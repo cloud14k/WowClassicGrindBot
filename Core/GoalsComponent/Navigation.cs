@@ -11,6 +11,7 @@ using SharedLib.Extensions;
 
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Numerics;
 using System.Threading;
 
@@ -93,8 +94,9 @@ public sealed partial class Navigation : IDisposable
     private bool active;
     private Vector3 playerWorldPos;
 
-    private readonly Queue<PathRequest> pathRequests = new(1);
-    private readonly Queue<PathResult> pathResults = new(1);
+    private readonly ConcurrentQueue<PathRequest> pathRequests = new();
+    private readonly ConcurrentQueue<PathResult> pathResults = new();
+    private Exception? pathfinderFailure;
 
     private readonly CancellationToken token;
     private readonly Thread pathfinderThread;
@@ -205,8 +207,10 @@ public sealed partial class Navigation : IDisposable
     {
         active = true;
 
+        if (Volatile.Read(ref pathfinderFailure) is Exception failure)
+            throw new InvalidOperationException("Pathfinder worker failed.", failure);
         if (routeBlocked)
-            return;
+            throw new InvalidOperationException($"Navigation blocked at an unreachable waypoint in '{RouteFile}'.");
 
         if (wayPoints.Count == 0 && routeToNextWaypoint.Count == 0)
         {
@@ -219,6 +223,15 @@ public sealed partial class Navigation : IDisposable
         {
             result.Callback(result);
         }
+
+        if (routeBlocked)
+            throw new InvalidOperationException($"Navigation blocked at an unreachable waypoint in '{RouteFile}'.");
+        if (wayPoints.Count == 0 && routeToNextWaypoint.Count == 0)
+            return;
+
+        if (pathRequests.TryPeek(out PathRequest pending) &&
+            System.Diagnostics.Stopwatch.GetElapsedTime(pending.Time).TotalMilliseconds >= 30_000)
+            throw new TimeoutException("Pathfinder did not complete its request within 30 seconds.");
 
         if (token.IsCancellationRequested || pathRequests.Count > 0)
         {
@@ -853,7 +866,7 @@ public sealed partial class Navigation : IDisposable
                     {
                         pathResults.Enqueue(new PathResult(pathRequest, path, pathRequest.Callback));
                     }
-                    pathRequests.Dequeue();
+                    pathRequests.TryDequeue(out _);
                 }
                 catch (Exception ex) when (ex is BadImageFormatException or DllNotFoundException or PlatformNotSupportedException)
                 {
@@ -861,7 +874,15 @@ public sealed partial class Navigation : IDisposable
                     // missing or architecture-mismatched MPQ\StormLib_<arch>.dll.
                     // Stop the thread instead of taking the whole process down.
                     LogNativePathingLoadFailed(logger, ex);
-                    pathRequests.Dequeue();
+                    pathRequests.TryDequeue(out _);
+                    Volatile.Write(ref pathfinderFailure, ex);
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    pathRequests.TryDequeue(out _);
+                    Volatile.Write(ref pathfinderFailure, ex);
+                    logger.LogError(ex, "Pathfinder worker failed");
                     break;
                 }
             }

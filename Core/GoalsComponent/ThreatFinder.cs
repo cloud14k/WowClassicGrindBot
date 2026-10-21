@@ -1,7 +1,7 @@
 using Microsoft.Extensions.Logging;
 
 using System;
-using System.Threading;
+using static System.Diagnostics.Stopwatch;
 
 using static System.MathF;
 
@@ -20,9 +20,6 @@ namespace Core.Goals;
 /// </summary>
 public sealed class ThreatFinder
 {
-    private const int FAILED_SEARCHES_BEFORE_ROUTE_FALLBACK = 2;
-    private const int ROUTE_FALLBACK_TIMEOUT_MS = 120_000;
-
     private readonly ILogger<ThreatFinder> logger;
     private readonly ConfigurableInput input;
     private readonly Wait wait;
@@ -30,21 +27,6 @@ public sealed class ThreatFinder
     private readonly AddonBits bits;
     private readonly CombatLog combatLog;
     private int failedSearches;
-    private long routeFallbackUntil;
-    private int skipWaypointPending;
-
-    public bool RouteFallbackActive =>
-        Environment.TickCount64 < Interlocked.Read(ref routeFallbackUntil);
-
-    public bool ConsumeRouteFallbackSkip() =>
-        Interlocked.Exchange(ref skipWaypointPending, 0) != 0;
-
-    public void OnRouteWaypointReached()
-    {
-        failedSearches = 0;
-        Interlocked.Exchange(ref routeFallbackUntil, 0);
-        Interlocked.Exchange(ref skipWaypointPending, 0);
-    }
 
     public ThreatFinder(ILogger<ThreatFinder> logger,
         ConfigurableInput input, Wait wait,
@@ -136,23 +118,15 @@ public sealed class ThreatFinder
         if (combatLog.PlayerOrPetCombat() && !bits.Dead() && !bits.Target_Alive())
         {
             failedSearches++;
-            if (failedSearches >= FAILED_SEARCHES_BEFORE_ROUTE_FALLBACK && !RouteFallbackActive)
-            {
-                Interlocked.Exchange(ref routeFallbackUntil,
-                    Environment.TickCount64 + ROUTE_FALLBACK_TIMEOUT_MS);
-                Interlocked.Exchange(ref skipWaypointPending, 1);
-                logger.LogWarning(
-                    "No target after {FailedSearches} searches; yielding combat recovery and skipping to the next route waypoint.",
-                    failedSearches);
-            }
+            // Keep searching even when damage/corpse conditions prevent routes
+            // from running. Turn in bounded steps to expose enemies behind us.
+            input.PressFixed(input.TurnLeftKey, 250, default);
         }
     }
 
     private void ResetSearchFallback()
     {
         failedSearches = 0;
-        Interlocked.Exchange(ref routeFallbackUntil, 0);
-        Interlocked.Exchange(ref skipWaypointPending, 0);
     }
 
     private static void ResetCooldowns(ReadOnlySpan<KeyAction> span)
@@ -181,46 +155,36 @@ public sealed class ThreatFinder
 
         logger.LogWarning("Turn away from dead softTarget due locking current target interaction!");
 
-        float startDirection = playerReader.Direction;
+        float previousDirection = playerReader.Direction;
         float totalRotation = 0f;
+        long started = GetTimestamp();
 
         ConsoleKey turnKey = Random.Shared.Next(2) == 0
             ? input.TurnLeftKey
             : input.TurnRightKey;
 
-        input.SetKeyState(turnKey, true, false);
-
-        while (bits.SoftInteract() && bits.SoftInteract_Dead())
+        try
         {
-            wait.Update();
-
-            float currentDirection = playerReader.Direction;
-            float delta = Abs(currentDirection - startDirection);
-            if (delta > PI)
+            input.SetKeyState(turnKey, true, false);
+            while (bits.SoftInteract() && bits.SoftInteract_Dead() &&
+                !bits.Dead() && combatLog.PlayerOrPetCombat() &&
+                totalRotation < Tau - 0.2f && GetElapsedTime(started).TotalMilliseconds < 2500)
             {
-                delta = Tau - delta;
-            }
-
-            totalRotation = delta;
-
-            // Safety: if we've turned nearly 360°, soft target is everywhere - strafe instead
-            if (totalRotation >= Tau - 0.2f)
-            {
-                input.SetKeyState(turnKey, false, false);
-                logger.LogWarning("Full rotation without clearing soft target - strafe!");
-
-                KeyAction strafeAction = Random.Shared.Next(2) == 0
-                    ? input.StrafeLeft
-                    : input.StrafeRight;
-
-                input.PressFixed(strafeAction.ConsoleKey, 500, default);
                 wait.Update();
-
-                return;
+                float currentDirection = playerReader.Direction;
+                totalRotation += Abs(SplineFollowerCore.WrapPi(currentDirection - previousDirection));
+                previousDirection = currentDirection;
             }
         }
+        finally { input.SetKeyState(turnKey, false, true); }
 
-        input.SetKeyState(turnKey, false, false);
+        if (!bits.Dead() && combatLog.PlayerOrPetCombat() &&
+            bits.SoftInteract() && bits.SoftInteract_Dead())
+        {
+            logger.LogWarning("Dead soft target persisted after bounded turn; strafing");
+            input.PressFixed(input.StrafeLeft.ConsoleKey, 500, default);
+            return;
+        }
         if (logger.IsEnabled(LogLevel.Information))
         {
             logger.LogInformation("Cleared dead soft target after {TurnDegrees:F0} degree turn", totalRotation * 180f / PI);

@@ -17,6 +17,7 @@ public sealed class ApproachRecoveryGoal : GoapGoal
     private const double STALL_TIMEOUT_MS = 2500;
     private const double LAST_RETRY_GRACE_MS = ApproachThrottle.STATIONARY_TARGET_REPEAT_MS;
     private const int MAX_RETRIES = 3;
+    private const double MAX_RECOVERY_DURATION_MS = 10_000;
 
     private readonly ILogger<ApproachRecoveryGoal> logger;
     private readonly PlayerReader playerReader;
@@ -26,7 +27,8 @@ public sealed class ApproachRecoveryGoal : GoapGoal
     private readonly ConfigurableInput input;
 
     private int trackedTargetGuid;
-    private int exhaustedTargetGuid;
+    private int clearAttempts;
+    private long lastClearAt;
     private long stalledSince;
     private int retries;
     private bool stalledLogged;
@@ -65,15 +67,6 @@ public sealed class ApproachRecoveryGoal : GoapGoal
         int targetGuid = playerReader.TargetGuid;
         bool pullRange = playerReader.WithInPullRange();
 
-        if (exhaustedTargetGuid != 0)
-        {
-            if (targetGuid == exhaustedTargetGuid)
-                return false;
-
-            logger.LogInformation("[ApproachRecovery] target changed, reset exhausted={OldTargetGuid} new={NewTargetGuid}", exhaustedTargetGuid, targetGuid);
-            exhaustedTargetGuid = 0;
-        }
-
         string? blockedReason = GetStallBlockReason(targetGuid, pullRange);
         if (blockedReason != null)
         {
@@ -102,6 +95,8 @@ public sealed class ApproachRecoveryGoal : GoapGoal
             retries = 0;
             stalledLogged = false;
             lastRetryAt = 0;
+            clearAttempts = 0;
+            lastClearAt = 0;
             logger.LogInformation("[ApproachRecovery] tracking target={TargetGuid}", targetGuid);
             return false;
         }
@@ -124,21 +119,26 @@ public sealed class ApproachRecoveryGoal : GoapGoal
 
     public override void Update()
     {
-        if (GetStallBlockReason(trackedTargetGuid, playerReader.WithInPullRange()) != null)
+        if (trackedTargetGuid != playerReader.TargetGuid ||
+            GetStallBlockReason(trackedTargetGuid, playerReader.WithInPullRange()) != null)
         {
             ResetTracking();
             return;
         }
 
-        if (retries >= MAX_RETRIES)
+        if (retries >= MAX_RETRIES ||
+            GetElapsedTime(stalledSince).TotalMilliseconds >= MAX_RECOVERY_DURATION_MS)
         {
-            if (GetElapsedTime(lastRetryAt).TotalMilliseconds < LAST_RETRY_GRACE_MS)
+            if ((lastRetryAt != 0 && GetElapsedTime(lastRetryAt).TotalMilliseconds < LAST_RETRY_GRACE_MS) ||
+                (clearAttempts > 0 && GetElapsedTime(lastClearAt).TotalMilliseconds < 1000))
                 return;
 
+            if (clearAttempts >= 3)
+                throw new InvalidOperationException("Approach recovery could not clear the stalled target.");
             logger.LogWarning("[ApproachRecovery] max retries reached target={TargetGuid}; clearing target", trackedTargetGuid);
-            exhaustedTargetGuid = trackedTargetGuid;
+            clearAttempts++;
+            lastClearAt = GetTimestamp();
             input.PressClearTarget();
-            ResetTracking();
             return;
         }
 
@@ -168,5 +168,7 @@ public sealed class ApproachRecoveryGoal : GoapGoal
         retries = 0;
         stalledLogged = false;
         lastRetryAt = 0;
+        clearAttempts = 0;
+        lastClearAt = 0;
     }
 }

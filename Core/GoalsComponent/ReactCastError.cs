@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 
 using System;
 using System.Numerics;
+using System.Threading;
 
 using static System.MathF;
 
@@ -55,7 +56,7 @@ public sealed partial class ReactCastError
         this.direction = direction;
     }
 
-    public void Do(KeyAction item)
+    public void Do(KeyAction item, CancellationToken token = default)
     {
         UI_ERROR value = (UI_ERROR)playerReader.CastEvent.Value;
         switch (value)
@@ -96,11 +97,11 @@ public sealed partial class ReactCastError
                 {
                     LogReactWaitLoseDebuff(logger, value);
 
-                    WaitDebuffChange(wait, debuffCount, playerReader);
-                    static void WaitDebuffChange(Wait wait,
-                        int debuffCount, PlayerReader playerReader) =>
-                        wait.While(() =>
-                        debuffCount == playerReader.AuraCount.PlayerDebuff);
+                    // Counts cannot identify a stun: another debuff can take
+                    // its place. Yield after a short window and retry next tick.
+                    wait.Until(CastingHandler.SPELL_QUEUE, () =>
+                        token.IsCancellationRequested || bits.Dead() ||
+                        debuffCount != playerReader.AuraCount.PlayerDebuff);
                 }
                 else
                 {
@@ -198,14 +199,15 @@ public sealed partial class ReactCastError
 
                 break;
             case UI_ERROR.SPELL_FAILED_MOVING:
-                wait.While(bits.Falling);
+                wait.While(bits.Falling, token);
                 stopMoving.Stop();
                 float stopElapsedMs = wait.Until(CastingHandler.SPELL_QUEUE_HALF, bits.NotMoving);
                 LogReactStopMoving(logger, value, stopElapsedMs);
                 break;
             case UI_ERROR.ERR_SPELL_FAILED_ANOTHER_IN_PROGRESS:
                 LogReactWaitTillCasting(logger, value);
-                wait.While(playerReader.IsCasting);
+                wait.Until(Math.Max(playerReader.RemainCastMs, CastingHandler.GCD), () =>
+                    token.IsCancellationRequested || bits.Dead() || !playerReader.IsCasting());
                 break;
             case UI_ERROR.ERR_BADATTACKPOS:
                 if (bits.Auto_Attack())

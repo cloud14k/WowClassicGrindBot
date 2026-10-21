@@ -1,86 +1,119 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
-using System.Runtime.CompilerServices;
 using System.Threading;
 
 using static System.Diagnostics.Stopwatch;
 
 namespace Core;
 
+public sealed class AddonFrameTimeoutException : TimeoutException
+{
+    public AddonFrameTimeoutException() : base("No addon frame received for 1000ms.") { }
+}
+
 public sealed class Wait
 {
+    public const int FRAME_TIMEOUT_MS = 1000;
     private readonly ManualResetEventSlim globalTime;
     private readonly CancellationToken token;
+
+    // Wait is process-wide; session cancellation belongs to the executing thread.
+    [ThreadStatic] private static CancellationToken executionToken;
+    [ThreadStatic] private static CancellationToken controlToken;
+    public static CancellationScope WithCancellation(CancellationToken token, CancellationToken control = default) => new(token, control);
+
+    public readonly struct CancellationScope : IDisposable
+    {
+        private readonly CancellationToken previous;
+        private readonly CancellationToken previousControl;
+        internal CancellationScope(CancellationToken token, CancellationToken control)
+        {
+            previous = executionToken;
+            previousControl = controlToken;
+            executionToken = token;
+            controlToken = control;
+        }
+        public void Dispose()
+        {
+            executionToken = previous;
+            controlToken = previousControl;
+        }
+    }
 
     public Wait(ManualResetEventSlim globalTime, CancellationTokenSource cts)
     {
         this.globalTime = globalTime;
-        this.token = cts.Token;
+        token = cts.Token;
     }
 
-    public void Update()
+    private void CheckCancellation()
     {
-        globalTime.Wait();
-        globalTime.Reset();
+        token.ThrowIfCancellationRequested();
+        executionToken.ThrowIfCancellationRequested();
+        controlToken.ThrowIfCancellationRequested();
     }
 
-    public void Update(CancellationToken token = default)
+    private bool NextFrame(int timeoutMs, CancellationToken cancellation = default)
     {
-        try
+        long start = GetTimestamp();
+        do
         {
-            globalTime.Wait(token);
-        }
-        catch (OperationCanceledException) { }
-
-        globalTime.Reset();
+            CheckCancellation();
+            if (cancellation.IsCancellationRequested) return false;
+            int remaining = Math.Max(0, timeoutMs - (int)GetElapsedTime(start).TotalMilliseconds);
+            if (globalTime.Wait(Math.Min(remaining, 50), token))
+            {
+                CheckCancellation();
+                if (cancellation.IsCancellationRequested) return false;
+                globalTime.Reset();
+                return true;
+            }
+        } while (GetElapsedTime(start).TotalMilliseconds < timeoutMs);
+        return false;
     }
 
-    public bool Update(int timeoutMs)
+    public void Update() => Update(CancellationToken.None);
+
+    public void Update(CancellationToken cancellation)
     {
-        bool result = globalTime.Wait(timeoutMs);
-        if (!result)
-        {
-            return result;
-        }
-
-        globalTime.Reset();
-        return result;
+        if (!NextFrame(FRAME_TIMEOUT_MS, cancellation) && !cancellation.IsCancellationRequested)
+            throw new AddonFrameTimeoutException();
     }
+
+    public bool Update(int timeoutMs) => NextFrame(timeoutMs);
 
     public void Fixed(int durationMs)
     {
-        token.WaitHandle.WaitOne(durationMs);
+        long start = GetTimestamp();
+        while (GetElapsedTime(start).TotalMilliseconds < durationMs)
+        {
+            CheckCancellation();
+            token.WaitHandle.WaitOne(Math.Min(50,
+                Math.Max(1, durationMs - (int)GetElapsedTime(start).TotalMilliseconds)));
+        }
     }
 
-    [SkipLocalsInit]
-    public bool Till(int timeoutMs, Func<bool> interrupt)
+    private bool NextFrameUntil(long start, int timeoutMs, CancellationToken cancellation = default)
+    {
+        int remaining = Math.Max(0, timeoutMs - (int)GetElapsedTime(start).TotalMilliseconds);
+        bool received = NextFrame(Math.Min(remaining, FRAME_TIMEOUT_MS), cancellation);
+        if (!received && !cancellation.IsCancellationRequested && remaining > FRAME_TIMEOUT_MS)
+            throw new AddonFrameTimeoutException();
+        return received;
+    }
+
+    public bool Till(int timeoutMs, Func<bool> interrupt) => timeoutMs <= 0 || Until(timeoutMs, interrupt) < 0;
+
+    public float Until(int timeoutMs, Func<bool> interrupt)
     {
         long start = GetTimestamp();
         while (GetElapsedTime(start).TotalMilliseconds < timeoutMs)
         {
-            if (interrupt())
-                return false;
-
-            Update();
+            CheckCancellation();
+            if (interrupt()) return (float)GetElapsedTime(start).TotalMilliseconds;
+            if (!NextFrameUntil(start, timeoutMs)) break;
         }
-
-        return true;
-    }
-
-    [SkipLocalsInit]
-    public float Until(int timeoutMs, Func<bool> interrupt)
-    {
-        long start = GetTimestamp();
-        float elapsedMs;
-        while ((elapsedMs = (float)GetElapsedTime(start).TotalMilliseconds) < timeoutMs)
-        {
-            if (interrupt())
-                return elapsedMs;
-
-            Update();
-        }
-
-        return -elapsedMs;
+        return -(float)GetElapsedTime(start).TotalMilliseconds;
     }
 
     public float UntilCount(int count, Func<bool> interrupt)
@@ -88,91 +121,71 @@ public sealed class Wait
         long start = GetTimestamp();
         for (int i = 0; i < count; i++)
         {
-            if (interrupt())
-                return (float)GetElapsedTime(start).TotalMilliseconds;
-
+            CheckCancellation();
+            if (interrupt()) return (float)GetElapsedTime(start).TotalMilliseconds;
             Update();
         }
         return -(float)GetElapsedTime(start).TotalMilliseconds;
     }
 
-    [SkipLocalsInit]
-    public float Until(int timeoutMs, CancellationToken token)
+    public float Until(int timeoutMs, CancellationToken cancellation)
     {
         long start = GetTimestamp();
-        float elapsedMs;
-        while ((elapsedMs = (float)GetElapsedTime(start).TotalMilliseconds) < timeoutMs)
+        while (GetElapsedTime(start).TotalMilliseconds < timeoutMs)
         {
-            if (token.IsCancellationRequested)
-                return elapsedMs;
-
-            Update();
+            CheckCancellation();
+            if (cancellation.IsCancellationRequested) return (float)GetElapsedTime(start).TotalMilliseconds;
+            if (!NextFrameUntil(start, timeoutMs, cancellation)) break;
         }
-
-        return -elapsedMs;
+        float elapsed = (float)GetElapsedTime(start).TotalMilliseconds;
+        return cancellation.IsCancellationRequested ? elapsed : -elapsed;
     }
 
-    [SkipLocalsInit]
     public float Until(int timeoutMs, Func<bool> interrupt, Action repeat)
-    {
-        long start = GetTimestamp();
-        float elapsedMs;
-        while ((elapsedMs = (float)GetElapsedTime(start).TotalMilliseconds) < timeoutMs)
-        {
-            repeat.Invoke();
-            if (interrupt())
-                return elapsedMs;
+        => UntilCore(timeoutMs, interrupt, repeat, repeatFirst: true);
 
-            Update();
-        }
-
-        return -elapsedMs;
-    }
-
-    [SkipLocalsInit]
     public float UntilWithoutRepeat(int timeoutMs, Func<bool> interrupt, Action repeat)
+        => UntilCore(timeoutMs, interrupt, repeat, repeatFirst: false);
+
+    private float UntilCore(int timeoutMs, Func<bool> interrupt, Action repeat, bool repeatFirst)
     {
         long start = GetTimestamp();
-        float elapsedMs;
-        while ((elapsedMs = (float)GetElapsedTime(start).TotalMilliseconds) < timeoutMs)
+        while (GetElapsedTime(start).TotalMilliseconds < timeoutMs)
         {
-            if (interrupt())
-                return elapsedMs;
-            else
-                repeat.Invoke();
-
-            Update();
+            CheckCancellation();
+            if (repeatFirst) repeat();
+            if (interrupt()) return (float)GetElapsedTime(start).TotalMilliseconds;
+            if (!repeatFirst) repeat();
+            if (!NextFrameUntil(start, timeoutMs)) break;
         }
-
-        return -elapsedMs;
+        return -(float)GetElapsedTime(start).TotalMilliseconds;
     }
 
-    [SkipLocalsInit]
     public float AfterEquals<T>(int timeoutMs, int updateCount, Func<T> func, Action? repeat = null)
     {
         long start = GetTimestamp();
-        float elapsedMs;
-        while ((elapsedMs = (float)GetElapsedTime(start).TotalMilliseconds) < timeoutMs)
+        while (GetElapsedTime(start).TotalMilliseconds < timeoutMs)
         {
+            CheckCancellation();
             T initial = func();
-
             repeat?.Invoke();
-
             for (int i = 0; i < updateCount; i++)
-                Update();
-
+                if (!NextFrameUntil(start, timeoutMs))
+                    return -(float)GetElapsedTime(start).TotalMilliseconds;
             if (EqualityComparer<T>.Default.Equals(initial, func()))
-                return elapsedMs;
+                return (float)GetElapsedTime(start).TotalMilliseconds;
         }
-
-        return -elapsedMs;
+        return -(float)GetElapsedTime(start).TotalMilliseconds;
     }
 
-    public void While(Func<bool> condition, CancellationToken token = default)
+    public void While(Func<bool> condition, CancellationToken cancellation = default)
     {
-        while (!token.IsCancellationRequested && condition())
+        long start = GetTimestamp();
+        while (!cancellation.IsCancellationRequested && condition())
         {
-            Update(token);
+            if (GetElapsedTime(start).TotalMilliseconds >= 30_000)
+                throw new TimeoutException("Addon condition did not complete within 30 seconds.");
+            Update(cancellation);
         }
     }
 }

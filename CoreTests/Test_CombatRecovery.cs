@@ -122,7 +122,7 @@ internal static class Test_CombatRecovery
         Console.WriteLine($"PASS: {message}");
     }
 
-    private sealed class Fixture : IDisposable
+    internal sealed class Fixture : IDisposable
     {
         private readonly CancellationTokenSource stopping = new();
         private readonly ManualResetEventSlim frameReady = new(true);
@@ -138,6 +138,10 @@ internal static class Test_CombatRecovery
         public Wait Wait { get; }
         public FakeInput Backend { get; }
         public ThreatFinder Finder { get; }
+        public ConfigurableInput Input { get; }
+        public WowProcessInput ProcessInput => processInput;
+        public ManualResetEventSlim FrameReady => frameReady;
+        public void StopFrames() { frameTicker.Change(Timeout.Infinite, Timeout.Infinite); frameReady.Reset(); }
 
         public Fixture()
         {
@@ -155,9 +159,9 @@ internal static class Test_CombatRecovery
             router.GetType().GetField("active", BindingFlags.Instance | BindingFlags.NonPublic)
                 .SetValue(router, Backend);
 
-            ConfigurableInput input = new(NullLogger<ConfigurableInput>.Instance,
+            ConfigurableInput input = Input = new(NullLogger<ConfigurableInput>.Instance,
                 processInput, Config, recorder);
-            Player = new(Provider, null, null, Bits, null, null);
+            Player = new(Provider, null, null, Bits, new SpellInRange(), null);
             CombatLog = new(Bits);
             Wait = new(frameReady, stopping);
             Finder = new(NullLogger<ThreatFinder>.Instance, input, Wait, Player, Bits, CombatLog);
@@ -174,6 +178,8 @@ internal static class Test_CombatRecovery
             Provider.Data[68] = 1;
             Bits.Update(Provider);
             CombatLog.Reset();
+            CombatLog.ToPull.Clear();
+            Backend.OnPress = _ => { };
             Config.TargetNearestTarget.ResetCooldown();
             Backend.Pressed.Clear();
             frameReady.Set();
@@ -198,10 +204,11 @@ internal static class Test_CombatRecovery
         }
     }
 
-    private sealed class FakeInput(ManualResetEventSlim frameReady) : IInput
+    internal sealed class FakeInput(ManualResetEventSlim frameReady) : IInput
     {
         public List<ConsoleKey> Pressed { get; } = [];
         public Action<ConsoleKey> OnPress { get; set; } = _ => { };
+        public List<(ConsoleKey Key, bool Down)> States { get; } = [];
         public int PressRandom(int key, int milliseconds) => PressRandom(key, milliseconds, default);
         public int PressRandom(int key, int milliseconds, CancellationToken token)
         {
@@ -212,8 +219,8 @@ internal static class Test_CombatRecovery
         }
         public void PressFixed(int key, int milliseconds, CancellationToken token)
             => PressRandom(key, milliseconds, token);
-        public void KeyDown(int key) { }
-        public void KeyUp(int key) { }
+        public void KeyDown(int key) { States.Add(((ConsoleKey)key, true)); }
+        public void KeyUp(int key) { States.Add(((ConsoleKey)key, false)); }
         public void SetCursorPos(Point point) { }
         public void RightClick(Point point) { }
         public void LeftClick(Point point) { }

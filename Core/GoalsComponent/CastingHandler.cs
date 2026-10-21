@@ -859,7 +859,7 @@ public sealed partial class CastingHandler
             }
 
             LogFailedAttemptTryAgain(logger, item.Name);
-            react.Do(item);
+            react.Do(item, token);
 
             if (token.IsCancellationRequested ||
                 castStrategy(item, token) != CastResult.Success)

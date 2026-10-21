@@ -55,6 +55,12 @@ project.lock.json
 project.fragment.lock.json
 artifacts/
 
+# Local WinSCP portable bundle and FTP credentials, used by launch publishing.
+/launch/WinSCP.exe
+/launch/WinSCP.com
+/launch/WinSCP.ini
+/launch/updater.json
+
 *_i.c
 *_p.c
 *_i.h

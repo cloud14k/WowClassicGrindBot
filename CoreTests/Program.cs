@@ -50,6 +50,7 @@ internal sealed class Program
         ["routegen"] = Test_RouteGeneration,
         ["npc-regression"] = args => Test_NpcNameFinderRegression.Run(logger),
         ["combat-recovery"] = _ => Test_CombatRecovery.Run(),
+        ["goal-liveness"] = _ => Test_GoalLiveness.Run(),
         ["moveto"] = args => Test_MoveTo.Run(logger, loggerFactory, UseDxgi, args),
         ["target"] = args => Test_Target.Run(logger, loggerFactory, UseDxgi, args),
         ["pull"] = args => Test_Pull.Run(logger, loggerFactory, UseDxgi, args),
@@ -62,7 +63,7 @@ internal sealed class Program
 
     /// <summary>Suites that need no WoW process - see the attach decision in Main.</summary>
     private static readonly HashSet<string> offlineSuites =
-        new(StringComparer.OrdinalIgnoreCase) { "navmesh", "p45", "forever-region", "routegen", "npc-regression", "combat-recovery", "state", "keybindings", "record" };
+        new(StringComparer.OrdinalIgnoreCase) { "navmesh", "p45", "forever-region", "routegen", "npc-regression", "combat-recovery", "goal-liveness", "state", "keybindings", "record" };
 
     public static Task Main(string[] args)
     {

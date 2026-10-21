@@ -11,8 +11,7 @@ namespace Core.Goals;
 /// <see cref="PullTargetGoal"/> all need <c>targetisalive</c>;
 /// <see cref="ConsumeCorpseGoal"/>, <see cref="LootGoal"/>,
 /// <see cref="CorpseConsumedGoal"/>, Parallel and WrongZone can be gated on being
-/// out of combat or out of danger. FollowRoute is normally gated too, but can
-/// take over briefly after repeated failed target searches. The result was the long
+/// out of combat or out of danger. FollowRoute is normally gated too. The result was the long
 /// standing <c>NO PLAN</c> idle while a second mob beat the character to death -
 /// issues #795, #823.
 /// </para>
@@ -59,7 +58,8 @@ public sealed class FindThreatGoal : GoapGoal
         AddEffect(GoapKey.targetisalive, true);
     }
 
-    public override bool CanRun() => !threatFinder.RouteFallbackActive;
+    // Recovery also runs in sessions with no usable route.
+    public override bool CanRun() => true;
 
     public override void Update()
     {

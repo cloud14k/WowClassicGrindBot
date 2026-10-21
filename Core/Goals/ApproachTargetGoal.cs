@@ -79,6 +79,8 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
     private readonly bool selectedTargetOnly;
 
     private long approachStart;
+    private int timeoutAttempts;
+    private long lastTimeoutAttempt;
 
     private double nextStuckCheckTime;
 
@@ -142,6 +144,10 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         if (e.GetType() == typeof(ResumeEvent))
         {
             approachStart = GetTimestamp();
+            probe = CloserTargetProbe.Idle;
+            approachExecutor.ResetForNewChase();
+            SetNextStuckTimeCheck();
+            timeoutAttempts = 0;
         }
     }
 
@@ -154,6 +160,7 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         initialMinRange = playerReader.MinRange();
 
         approachStart = GetTimestamp();
+        timeoutAttempts = 0;
         approachExecutor.ResetForNewChase();
         SetNextStuckTimeCheck();
 
@@ -169,6 +176,10 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
     public override void Update()
     {
         wait.Update();
+
+        bool inCombat = combatLog.PlayerOrPetCombat();
+        if (inCombat)
+            probe = CloserTargetProbe.Idle;
 
         if (bits.Combat() && !bits.Target_Combat() &&
             !combatLog.ToPull.Contains(playerReader.TargetGuid))
@@ -189,10 +200,25 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         // has not replanned yet. A press inside that lag window restarts the
         // interact run onto a mob the player already stands on, which is what
         // carries a melee class past it.
+        if (ApproachDurationMs > MAX_APPROACH_DURATION_MS)
+        {
+            if (timeoutAttempts > 0 && GetElapsedTime(lastTimeoutAttempt).TotalMilliseconds < 1000)
+                return;
+            if (timeoutAttempts >= 3)
+                throw new InvalidOperationException("Approach timed out and the target could not be cleared.");
+            timeoutAttempts++;
+            lastTimeoutAttempt = GetTimestamp();
+            logger.LogWarning("Approach timed out; stopping movement and clearing target");
+            stopMoving.Stop();
+            input.PressClearTarget();
+            wait.Update();
+            return;
+        }
+
         if (!ProbeInFlight)
             approachExecutor.TryPress(playerReader.WithInCombatRange());
 
-        if (!bits.Combat())
+        if (!inCombat)
         {
             NonCombatApproach();
             RandomJump();
@@ -245,17 +271,6 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
 
                 return;
             }
-        }
-
-        if (ApproachDurationMs > MAX_APPROACH_DURATION_MS)
-        {
-            logger.LogWarning("Too long time. Clear Target. Turn away.");
-
-            input.PressClearTarget();
-            input.TurnRandomDir(250 + Random.Shared.Next(250));
-            wait.Update();
-
-            return;
         }
 
         if (!selectedTargetOnly && UpdateCloserTargetProbe())

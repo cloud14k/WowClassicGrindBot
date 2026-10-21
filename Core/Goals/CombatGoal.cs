@@ -10,7 +10,7 @@ using static System.MathF;
 
 namespace Core.Goals;
 
-public sealed class CombatGoal : GoapGoal
+public sealed class CombatGoal : GoapGoal, IGoapEventListener
 {
     public const int COMBAT_TIMEOUT_MS = 180_000;
 
@@ -34,7 +34,11 @@ public sealed class CombatGoal : GoapGoal
     private float lastMinDistance;
     private float lastMaxDistance;
     private long combatStartedAt;
-    private bool timeoutHandled;
+    private int trackedTargetGuid;
+    private int lastTargetHealth;
+    private int timeoutAttempts;
+    private long lastTimeoutAttempt;
+    private long pausedAt;
 
     public CombatGoal(ILogger<CombatGoal> logger, ConfigurableInput input,
         Wait wait, PlayerReader playerReader, StopMoving stopMoving, AddonBits bits,
@@ -82,6 +86,18 @@ public sealed class CombatGoal : GoapGoal
     // Loot-only sessions do not need CombatGoal registered as an action goal.
     public void OnGoapEvent(GoapEventArgs e)
     {
+        if (e is PauseEvent)
+            pausedAt = Stopwatch.GetTimestamp();
+        else if (e is ResumeEvent)
+        {
+            if (pausedAt != 0)
+                combatStartedAt += Stopwatch.GetTimestamp() - pausedAt;
+            else
+                ResetCombatTracking();
+            pausedAt = 0;
+        }
+        else if (e is AbortEvent)
+            ResetCombatTracking();
         if (e is GoapStateEvent state && state.Key == GoapKey.producedcorpse)
         {
             float distance = (lastMaxDistance + lastMinDistance) / 2f;
@@ -94,10 +110,17 @@ public sealed class CombatGoal : GoapGoal
         }
     }
 
+    // The agent already publishes corpse locations from kill credit. Only
+    // session-control events belong to the normal listener registration.
+    void IGoapEventListener.OnGoapEvent(GoapEventArgs e)
+    {
+        if (e is PauseEvent or ResumeEvent or AbortEvent)
+            OnGoapEvent(e);
+    }
+
     public override void OnEnter()
     {
-        combatStartedAt = Stopwatch.GetTimestamp();
-        timeoutHandled = false;
+        ResetCombatTracking();
 
         if (mountHandler.IsMounted())
         {
@@ -212,13 +235,22 @@ public sealed class CombatGoal : GoapGoal
 
     private bool HandleCombatTimeout()
     {
-        if (timeoutHandled ||
-            Stopwatch.GetElapsedTime(combatStartedAt).TotalMilliseconds < COMBAT_TIMEOUT_MS)
+        int health = playerReader.TargetHealthPercent();
+        if (trackedTargetGuid != playerReader.TargetGuid || health < lastTargetHealth)
+            ResetCombatTracking();
+        lastTargetHealth = health;
+
+        if (Stopwatch.GetElapsedTime(combatStartedAt).TotalMilliseconds < COMBAT_TIMEOUT_MS)
         {
-            return timeoutHandled;
+            return false;
         }
 
-        timeoutHandled = true;
+        if (timeoutAttempts > 0 && Stopwatch.GetElapsedTime(lastTimeoutAttempt).TotalMilliseconds < 1000)
+            return true;
+        if (timeoutAttempts >= 3)
+            throw new InvalidOperationException("Combat target could not be cleared after three recovery attempts.");
+        timeoutAttempts++;
+        lastTimeoutAttempt = Stopwatch.GetTimestamp();
         logger.LogWarning(
             "Combat exceeded {TimeoutMs}ms for target {TargetGuid}; clearing target to replan",
             COMBAT_TIMEOUT_MS, playerReader.TargetGuid);
@@ -238,6 +270,16 @@ public sealed class CombatGoal : GoapGoal
         }
 
         return true;
+    }
+
+    private void ResetCombatTracking()
+    {
+        trackedTargetGuid = playerReader.TargetGuid;
+        lastTargetHealth = playerReader.TargetHealthPercent();
+        combatStartedAt = Stopwatch.GetTimestamp();
+        timeoutAttempts = 0;
+        lastTimeoutAttempt = 0;
+        pausedAt = 0;
     }
 
     private System.Numerics.Vector3 GetCorpseLocation(float distance)

@@ -25,7 +25,7 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
     private readonly float cost;
     public override float Cost => cost;
     public override bool CanRun() => pathSettings.CanRun() &&
-        (!bits.Combat() || threatFinder.RouteFallbackActive);
+        (mapRoute.Length > 0 || pathSettings.Generate != null) && !bits.Combat();
 
     private const bool debug = false;
 
@@ -64,6 +64,8 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
 
     private DateTime onEnterTime;
     private bool refillByOther;
+    private long targetHandoffStartedAt;
+    private int consecutivePathFailures;
 
     #region IRouteProvider
 
@@ -143,6 +145,7 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
         navigation.OnPathCalculated += Navigation_OnPathCalculated;
         navigation.OnDestinationReached += Navigation_OnDestinationReached;
         navigation.OnWayPointReached += Navigation_OnWayPointReached;
+        navigation.OnNoPathFound += Navigation_OnNoPathFound;
 
         if (classConfig.GatheringMode)
         {
@@ -231,12 +234,14 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
 
     private void Resume()
     {
-        bool skippedFallbackWaypoint = threatFinder.ConsumeRouteFallbackSkip() &&
-            navigation.SkipCurrentWaypoint();
-
         SendGoapEvent(FollowRouteChanged.Instance);
 
         EnsureGenerated();
+        if (mapRoute.Length == 0)
+        {
+            navigation.SetWayPoints([]);
+            return;
+        }
 
         if (sideActivityCts.IsCancellationRequested)
         {
@@ -244,15 +249,7 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
         }
         sideActivityManualReset.Set();
 
-        if (skippedFallbackWaypoint)
-        {
-            refillByOther = false;
-            if (navigation.HasWaypoint())
-                navigation.Resume();
-            else
-                RefillWaypoints(false, skipClosest: true);
-        }
-        else if (!navigation.HasWaypoint() || refillByOther)
+        if (!navigation.HasWaypoint() || refillByOther)
         {
             refillByOther = false;
             RefillWaypoints(true);
@@ -316,8 +313,7 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
             input.PressJumpAscend();
         }
 
-        if (bits.Combat() && !classConfig.GatheringMode &&
-            !threatFinder.RouteFallbackActive) { return; }
+        if (bits.Combat() && !classConfig.GatheringMode) { return; }
 
         if (!sideActivityCts.IsCancellationRequested)
         {
@@ -334,9 +330,16 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
         }
         else
         {
-            if (!bits.Target())
+            if (!bits.Target() || Environment.TickCount64 - Interlocked.Read(ref targetHandoffStartedAt) >= 750)
             {
-                LogWarning("sideActivityCts is cancelled but needs to be restarted!");
+                // GOAP selected this route again, so the target was never
+                // accepted by a combat goal. Do not suspend navigation forever.
+                if (bits.Target())
+                {
+                    LogWarning("Target handoff timed out; clearing target and resuming route");
+                    input.PressClearTarget();
+                    wait.Update();
+                }
                 RestartSideActivityThread();
                 sideActivityManualReset.Set();
             }
@@ -357,7 +360,8 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
             if (pathSettings.CanRunSideActivity() &&
                 targetFinder.Search(npcNameToFind, bits.Target_NotDead, sideActivityCts.Token))
             {
-                if (bits.Target() && targetBlacklist.Is())
+                if (bits.Target() && (targetBlacklist.Is() ||
+                    (!bits.Target_Hostile() && !classConfig.TargetNeutral)))
                 {
                     Log("Blacklisted target found, clearing target");
                     input.PressClearTarget();
@@ -368,6 +372,7 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
                 if (bits.Target())
                 {
                     Log("Found target!");
+                    Interlocked.Exchange(ref targetHandoffStartedAt, Environment.TickCount64);
                     sideActivityCts.Cancel();
                     sideActivityManualReset.Reset();
                 }
@@ -385,7 +390,17 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
 
     private void RunSideActivity(Action activity)
     {
-        try { activity(); }
+        try
+        {
+            while (!sideActivityCts.IsCancellationRequested)
+            {
+                try { activity(); return; }
+                catch (AddonFrameTimeoutException)
+                {
+                    sideActivityManualReset.Wait(sideActivityCts.Token);
+                }
+            }
+        }
         catch (OperationCanceledException) when (sideActivityCts.IsCancellationRequested) { }
         catch (Exception ex)
         {
@@ -453,6 +468,16 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
         MountIfPossible();
     }
 
+    private void Navigation_OnNoPathFound()
+    {
+        if (++consecutivePathFailures >= 3)
+            throw new InvalidOperationException($"Route '{pathSettings.FileName}' has three unreachable waypoints.");
+
+        navigation.SkipCurrentWaypoint();
+        if (!navigation.HasWaypoint())
+            RefillWaypoints(false, skipClosest: true);
+    }
+
     private void Navigation_OnDestinationReached()
     {
         if (debug)
@@ -464,7 +489,7 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
 
     private void Navigation_OnWayPointReached()
     {
-        threatFinder.OnRouteWaypointReached();
+        consecutivePathFailures = 0;
         MountIfPossible();
     }
 
@@ -518,6 +543,11 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
 
     public void RefillWaypoints(bool onlyClosest, bool skipClosest = false)
     {
+        if (mapRoute.Length == 0)
+        {
+            navigation.SetWayPoints([]);
+            return;
+        }
         Log($"{nameof(RefillWaypoints)} - findClosest:{onlyClosest} - ThereAndBack:{pathSettings.PathThereAndBack}");
 
         // A Wander route is not walked twice. Re-sampling costs a cached component lookup

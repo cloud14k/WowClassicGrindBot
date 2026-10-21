@@ -65,6 +65,8 @@ public sealed partial class GoapAgent : IDisposable
     // Serializes a GOAP tick with pause/stop. Without this, an Update() could
     // press a key after the UI had already released input for a pause/stop.
     private readonly object controlSync = new();
+    private CancellationTokenSource controlInterrupt = new();
+    private readonly List<CancellationTokenSource> retiredControlInterrupts = new();
 
     private readonly IScreenCapture screenCapture;
     // Resolved only so the container constructs them - both subscribe in their
@@ -79,6 +81,7 @@ public sealed partial class GoapAgent : IDisposable
     private int lastCorpseTargetGuid;
     private float lastCorpseDistance;
     private bool hasLastCorpseTarget;
+    private bool currentGoalEntered;
 
     private volatile bool active;
     private volatile bool paused;
@@ -88,6 +91,8 @@ public sealed partial class GoapAgent : IDisposable
         get => active;
         set
         {
+            if (!value)
+                controlInterrupt.Cancel();
             lock (controlSync)
             {
                 if (active == value)
@@ -113,6 +118,7 @@ public sealed partial class GoapAgent : IDisposable
                 }
                 else
                 {
+                    ResetControlInterrupt();
                     paused = false;
                     if (decisionManager.Mode == DecisionMode.AI)
                         AI.Waiting();
@@ -142,6 +148,9 @@ public sealed partial class GoapAgent : IDisposable
     /// <summary>Temporarily suspends the current session while retaining its state and statistics.</summary>
     public void Pause()
     {
+        if (!active || paused)
+            return;
+        controlInterrupt.Cancel();
         lock (controlSync)
         {
             if (!active || paused)
@@ -173,6 +182,7 @@ public sealed partial class GoapAgent : IDisposable
             if (!active || !paused)
                 return;
 
+            ResetControlInterrupt();
             if (CurrentGoal is IGoapEventListener listener)
                 SendGoalEvent(listener, new ResumeEvent());
 
@@ -180,6 +190,16 @@ public sealed partial class GoapAgent : IDisposable
             sessionPauseEvent.Set();
             controlWakeEvent.Set();
         }
+    }
+
+    private void ResetControlInterrupt()
+    {
+        // A worker may still be unwinding an interrupted tick. Keep its token
+        // source alive until the worker is joined during disposal.
+        if (!controlInterrupt.IsCancellationRequested)
+            return;
+        retiredControlInterrupts.Add(controlInterrupt);
+        controlInterrupt = new();
     }
 
     private void ReleaseInputAndAbortGoals()
@@ -352,11 +372,36 @@ public sealed partial class GoapAgent : IDisposable
 
         sessionPauseEvent.Dispose();
         controlWakeEvent.Dispose();
+        controlInterrupt.Dispose();
+        foreach (CancellationTokenSource retired in retiredControlInterrupts)
+            retired.Dispose();
     }
 
     private void GoapThread()
     {
-        try { RunGoapThread(); }
+        try
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                sessionPauseEvent.Wait(cts.Token);
+                CancellationToken interrupted = controlInterrupt.Token;
+                try
+                {
+                    using var cancellation = Wait.WithCancellation(cts.Token, interrupted);
+                    RunGoapThread();
+                }
+                catch (OperationCanceledException) when (interrupted.IsCancellationRequested && !cts.IsCancellationRequested)
+                {
+                    // Let Pause/Stop finish resetting the gate and releasing input.
+                    lock (controlSync) { }
+                }
+                catch (AddonFrameTimeoutException ex)
+                {
+                    logger.LogWarning(ex, "Addon frames unavailable; pausing session and releasing input");
+                    Pause();
+                }
+            }
+        }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
         catch (Exception ex)
         {
@@ -420,10 +465,18 @@ public sealed partial class GoapAgent : IDisposable
                             wasEmpty = false;
                             CurrentGoal?.OnExit();
                             CurrentGoal = newGoal;
+                            currentGoalEntered = false;
 
                             LogNewGoal(logger, newGoal.Name);
                             logger.LogInformation("DecisionMode=Local ExecutedSource=Local Goal={Goal}", newGoal.Name);
-                            CurrentGoal.OnEnter();
+                        }
+
+                        // A frame timeout or Pause may interrupt OnEnter. Its
+                        // initialization must complete before the first Update.
+                        if (!currentGoalEntered)
+                        {
+                            newGoal.OnEnter();
+                            currentGoalEntered = true;
                         }
 
                         newGoal.Update();

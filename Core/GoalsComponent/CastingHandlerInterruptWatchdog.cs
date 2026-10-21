@@ -54,7 +54,9 @@ public sealed class CastingHandlerInterruptWatchdog : IDisposable
         {
             while (!token.IsCancellationRequested && initialValue == interrupt.Invoke())
             {
-                wait.Update(token);
+                try { wait.Update(token); }
+                catch (AddonFrameTimeoutException) { interruptCts.Cancel(); }
+                catch (OperationCanceledException) { return; }
                 try
                 {
                     resetEvent.Wait(token);
