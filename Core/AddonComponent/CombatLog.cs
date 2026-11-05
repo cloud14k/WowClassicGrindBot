@@ -102,6 +102,7 @@ public sealed class CombatLog : IReader
 
         DamageDone.Clear();
         DamageTaken.Clear();
+        ToPull.Clear();
         EnemySummons.Clear();
         RecentlyDead.Clear();
 
@@ -161,13 +162,16 @@ public sealed class CombatLog : IReader
             }
         }
 
+        // Observed death and kill credit are different signals. Somebody
+        // else's kill must retire this threat without producing our corpse.
+        int targetGuid = reader.GetInt(57);
+        if (bits.Target() && bits.Target_Dead() && targetGuid > 0)
+            RecordDeath(targetGuid);
+
         if (DeadGuid.Updated(reader) && DeadGuid.Value > 0)
         {
             int deadGuid = DeadGuid.Value;
-            DamageDone.Remove(deadGuid);
-            DamageTaken.Remove(deadGuid);
-            ToPull.Remove(deadGuid);
-            RecentlyDead.Add(deadGuid);
+            RecordDeath(deadGuid);
 
             if (deadGuid == PLAYER_DEATH_EVENT)
             {
@@ -190,9 +194,23 @@ public sealed class CombatLog : IReader
             DamageDone.Clear();
             EnemySummons.Clear();
             ToPull.Clear();
+            // Pet target data may outlive combat. Retain just that dead GUID
+            // so TargetPetTargetGoal cannot immediately select the corpse.
+            bool petTargetDead = RecentlyDead.Contains(petTargetGuid);
             RecentlyDead.Clear();
+            if (petTargetDead)
+                RecentlyDead.Add(petTargetGuid);
         }
 
         wasInCombat = engaged;
+    }
+
+    private void RecordDeath(int guid)
+    {
+        DamageDone.Remove(guid);
+        DamageTaken.Remove(guid);
+        ToPull.Remove(guid);
+        EnemySummons.Remove(guid);
+        RecentlyDead.Add(guid);
     }
 }

@@ -29,6 +29,7 @@ internal static class Test_GoalLiveness
         PauseWaitingTick();
         RecoveryKeepsSearching();
         CombatTimeout();
+        OtherPlayerKill();
         ApproachCombatTransition();
         ApproachRecoveryDeadline();
         RouteRecovery();
@@ -168,6 +169,122 @@ internal static class Test_GoalLiveness
         goal.GoapEvent += _ => corpseEvents++;
         ((IGoapEventListener)goal).OnGoapEvent(new GoapStateEvent(GoapKey.producedcorpse, true));
         Assert(corpseEvents == 0, "Session event subscription does not publish duplicate corpses");
+    }
+
+    private static void OtherPlayerKill()
+    {
+        using Test_CombatRecovery.Fixture f = new();
+        using SharedLib.CancellationTokenSource<GoapAgent> session = new();
+        f.Config.AutoPetAttack = false;
+        f.SetTarget(987, true, true);
+        f.Provider.Data[18] = 100;
+        f.Provider.Data[19] = 100;
+        f.Bits.Update(f.Provider);
+        StopMoving stop = new(f.ProcessInput, f.Player, session, f.Bits);
+        CombatGoal combat = new(NullLogger<CombatGoal>.Instance, f.Input, f.Wait, f.Player,
+            stop, f.Bits, f.Config, f.Config, null, f.CombatLog, new NoMount(), null, f.Finder);
+        combat.OnEnter();
+        f.CombatLog.DamageDone.Add(987);
+        f.CombatLog.DamageTaken.UnionWith([987, 999]);
+        f.CombatLog.ToPull.Add(987);
+        f.CombatLog.EnemySummons.Add(987);
+        int killCredit = 0;
+        f.CombatLog.KillCredit += () => killCredit++;
+
+        // Another player kills the target. UNIT_HEALTH ran before UnitIsDead
+        // became true, and the credited-death queue never publishes this GUID.
+        f.Provider.Data[19] = 0;
+        f.Bits.Update(f.Provider);
+        Assert(f.Bits.Target_Dead() && !f.Bits.Target_Alive() && !f.Bits.Target_NotDead(),
+            "Zero health with a known maximum detects target death despite a stale alive bit");
+        f.CombatLog.Update(f.Provider);
+        Assert(!f.CombatLog.DamageDone.Contains(987) && !f.CombatLog.DamageTaken.Contains(987) &&
+            !f.CombatLog.ToPull.Contains(987) && !f.CombatLog.EnemySummons.Contains(987) &&
+            f.CombatLog.DamageTaken.Contains(999),
+            "Uncredited target death removes only that target's combat history");
+        Assert(killCredit == 0 && f.CombatLog.DeadGuid.Value == 0,
+            "Observed death does not invent kill credit or a loot corpse");
+        Assert(f.CombatLog.RecentlyDead.Contains(987),
+            "An uncredited dead target cannot be reacquired through stale pet targeting");
+
+        GoapAgent agent = (GoapAgent)RuntimeHelpers.GetUninitializedObject(typeof(GoapAgent));
+        Set(agent, "bits", f.Bits);
+        Set(agent, "playerReader", f.Player);
+        Set(agent, "combatLog", f.CombatLog);
+        Set(agent, "mountHandler", new NoMount());
+        Set(agent, "<State>k__BackingField", new GoapAgentState());
+        Invoke<object>(agent, "UpdateWorldState");
+        FindThreatGoal recovery = new(f.Finder, f.Config, f.CombatLog);
+        Assert(!agent.WorldState[1 << (int)GoapKey.targetisalive] &&
+            GoapPlanner.Plan([combat, recovery], agent.WorldState, GoapPlanner.EmptyGoalState).Pop() == recovery,
+            "Production world-state planning leaves Combat for threat recovery without a kill event");
+
+        f.Config.StopAttack.ConsoleKey = ConsoleKey.F5;
+        f.Provider.Data[8] |= 1 << 20;
+        f.Bits.Update(f.Provider);
+        f.Backend.OnPress = key =>
+        {
+            if (key == ConsoleKey.Delete) f.SetTarget(0, false, false);
+            if (key == ConsoleKey.Tab)
+            {
+                f.Provider.Data[19] = 100;
+                f.SetTarget(999, true, true);
+            }
+        };
+        combat.Update();
+        Assert(f.Backend.Pressed.Contains(ConsoleKey.F5) && f.Backend.Pressed.Contains(ConsoleKey.Delete) &&
+            f.Player.TargetGuid == 999,
+            "An in-flight Combat tick stops attack, clears the dead target and reacquires the remaining attacker");
+
+        // Unknown health (e.g. just acquiring a target) is not evidence of death.
+        f.Reset();
+        f.SetTarget(1000, true, true);
+        f.Bits.Update(f.Provider);
+        Assert(f.Bits.Target_Alive(), "Unknown maximum health does not falsely declare a new target dead");
+        f.Provider.Data[18] = 100;
+        f.Provider.Data[19] = 1;
+        f.Bits.Update(f.Provider);
+        Assert(f.Bits.Target_Alive(), "A living target at one health remains alive");
+
+        // The same cleanup must not suppress a real credited kill arriving later.
+        f.Provider.Data[19] = 0;
+        f.Provider.Data[66] = 1000;
+        f.Bits.Update(f.Provider);
+        f.CombatLog.Update(f.Provider);
+        f.CombatLog.Update(f.Provider);
+        Assert(killCredit == 1, "A credited death still publishes exactly one kill after observed-death cleanup");
+
+        f.Reset();
+        f.SetTarget(1001, true, true);
+        f.Provider.Data[18] = 100;
+        f.Provider.Data[19] = 100;
+        f.Provider.Data[PlayerReader.PetTargetGuidCell] = 1001;
+        f.Provider.Data[8] &= ~(1 << 14);
+        f.CombatLog.DamageDone.Add(1001);
+        f.Bits.Update(f.Provider);
+        f.CombatLog.LastDamageDoneTime.UpdateTime();
+        f.CombatLog.Update(f.Provider);
+        Assert(f.CombatLog.PetEngaged, "Pet-only fight is engaged before the external kill");
+        f.Provider.Data[19] = 0;
+        f.Bits.Update(f.Provider);
+        f.CombatLog.Update(f.Provider);
+        Assert(!f.CombatLog.PlayerOrPetCombat(),
+            "A pet-only fight ends when another player kills its target without kill credit");
+        TargetPetTargetGoal petAssist = new(f.Input, f.Player, f.Bits, f.CombatLog, f.Wait);
+        Assert(!petAssist.CanRun(), "Combat exit retains enough death history to reject the pet's stale corpse target");
+        Invoke<object>(agent, "UpdateWorldState");
+        WaitGoal idle = new(NullLogger<WaitGoal>.Instance, f.Wait);
+        Assert(GoapPlanner.Plan([combat, recovery, idle], agent.WorldState, GoapPlanner.EmptyGoalState).Pop() == idle,
+            "No remaining combat selects a non-combat goal even without a kill event");
+
+        f.Reset();
+        f.SetTarget(1002, true, true);
+        f.Provider.Data[8] |= 1 << 1;
+        f.Bits.Update(f.Provider);
+        f.Backend.OnPress = key => { if (key == ConsoleKey.Delete) f.SetTarget(0, false, false); };
+        combat.Update();
+        Assert(!f.Bits.Target() && killCredit == 1,
+            "An explicit death flag also ends an in-flight combat tick with unknown health and no credit");
     }
 
     private static void ApproachCombatTransition()

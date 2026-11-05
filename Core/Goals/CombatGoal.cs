@@ -15,6 +15,7 @@ public sealed class CombatGoal : GoapGoal, IGoapEventListener
     public const int COMBAT_TIMEOUT_MS = 180_000;
 
     public override float Cost => 4f;
+    public override bool CanRun() => bits.Target_Alive();
 
     private readonly ILogger<CombatGoal> logger;
     private readonly ConfigurableInput input;
@@ -134,7 +135,8 @@ public sealed class CombatGoal : GoapGoal, IGoapEventListener
 
     public override void OnExit()
     {
-        if (combatLog.DamageTakenCount() > 0 && !bits.Target())
+        if ((combatLog.DamageTakenCount() > 0 && !bits.Target()) ||
+            (bits.Target() && bits.Target_Dead()))
         {
             stopMoving.Stop();
         }
@@ -143,6 +145,9 @@ public sealed class CombatGoal : GoapGoal, IGoapEventListener
     public override void Update()
     {
         wait.Update();
+
+        if (HandleLostTarget())
+            return;
 
         if (HandleCombatTimeout())
         {
@@ -207,30 +212,29 @@ public sealed class CombatGoal : GoapGoal, IGoapEventListener
             }
         }
 
-        if (!bits.Target() || (bits.Target() && bits.Target_Dead()))
+        HandleLostTarget();
+    }
+
+    private bool HandleLostTarget()
+    {
+        if (bits.Target_Alive())
+            return false;
+
+        logger.LogInformation("Target lost or dead; ending combat against {TargetGuid}", playerReader.TargetGuid);
+        stopMoving.Stop();
+        if (bits.Target())
         {
-            logger.LogInformation("Lost target!");
-
-            if (!selectedTargetOnly && combatLog.DamageTakenCount() > 0)
-            {
-                if (bits.Target() && bits.Target_Dead())
-                {
-                    logger.LogInformation("Clear current dead target!");
-                    input.PressClearTarget();
-                    wait.Update();
-                }
-
-                logger.LogWarning("Search Possible Threats!");
-                stopMoving.Stop();
-
-                threatFinder.FindPossibleThreats(Keys);
-            }
-            else
-            {
-                input.PressClearTarget();
-                wait.Update();
-            }
+            if (playerReader.IsCasting() || bits.Any_AutoAttack())
+                input.PressStopAttack();
+            input.PressClearTarget();
+            wait.Update();
         }
+
+        if (!selectedTargetOnly && !bits.Target_Alive() &&
+            combatLog.PlayerOrPetCombat() && combatLog.DamageTakenCount() > 0)
+            threatFinder.FindPossibleThreats(Keys);
+
+        return true;
     }
 
     private bool HandleCombatTimeout()

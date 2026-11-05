@@ -19,6 +19,13 @@ public sealed class AddonBits : IReader, IGameMenuWindowShown
         v1 = new(reader.GetInt(cell1));
         v2 = new(reader.GetInt(cell2));
         v3 = new(reader.GetInt(cell3));
+
+        // Health is sampled every addon frame, while the death bit in older
+        // addons is event-cached. A known, identified target at zero health
+        // is dead even if that event ran before UnitIsDead became true.
+        if (Target() && reader.GetInt(57) != 0 &&
+            reader.GetInt(18) > 0 && reader.GetInt(19) == 0)
+            v1[Mask._1] = true;
     }
 
     // -- value1 based flags
