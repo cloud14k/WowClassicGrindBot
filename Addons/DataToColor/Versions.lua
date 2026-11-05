@@ -8,7 +8,29 @@ local UnitLevel = UnitLevel
 
 local UnitChannelInfo = UnitChannelInfo
 local UnitCastingInfo = UnitCastingInfo
-local GetSpellInfo = GetSpellInfo
+local GetSpellInfo = GetSpellInfo or function(spellID)
+  local info = C_Spell.GetSpellInfo(spellID)
+  if info then
+    return info.name, nil, info.iconID, info.castTime, info.minRange, info.maxRange, info.spellID
+  end
+end
+DataToColor.GetSpellInfo = GetSpellInfo
+DataToColor.GetItemInfo = GetItemInfo or (C_Item and C_Item.GetItemInfo)
+
+-- Preserve the legacy tuple shape for callers while using the modern aura API.
+-- Secret aura data cannot be interpreted by Lua; leave it unavailable.
+local function ModernAura(unit, index, filter)
+  local aura = C_UnitAuras.GetAuraDataByIndex(unit, index, filter)
+  if (issecretvalue and issecretvalue(aura)) or not aura or (issecretvalue and (issecretvalue(aura.name)
+      or issecretvalue(aura.icon) or issecretvalue(aura.applications)
+      or issecretvalue(aura.duration) or issecretvalue(aura.expirationTime))) then
+    return nil
+  end
+  return aura.name, aura.icon, aura.applications, aura.dispelName, aura.duration,
+      aura.expirationTime, aura.sourceUnit, nil, nil, aura.spellId
+end
+DataToColor.UnitBuff = UnitBuff or function(unit, index) return ModernAura(unit, index, "HELPFUL") end
+DataToColor.UnitDebuff = UnitDebuff or function(unit, index) return ModernAura(unit, index, "HARMFUL") end
 
 local WOW_PROJECT_ID = WOW_PROJECT_ID or -1 -- -1 = Legacy client (old retail)
 local WOW_PROJECT_CLASSIC = WOW_PROJECT_CLASSIC
@@ -74,7 +96,11 @@ local Cata440 = DataToColor.IsClassic_Cata() and buildVersion >= 40400
 -- CLIENT VERSION ASSIGNMENT
 --------------------------------------------------------------------------------
 
-if DataToColor.IsLegacy() then
+-- Forever's WOW_PROJECT_ID is client-specific and does not match our wire
+-- protocol's ClientVersion enum. Interface 16001 identifies this product line.
+if buildVersion >= 16000 and buildVersion < 16100 then
+  DataToColor.ClientVersion = 20 -- ClientVersion.Forever
+elseif DataToColor.IsLegacy() then
   DataToColor.ClientVersion = 90 + math.floor(buildVersion / 10000)
 else
   DataToColor.ClientVersion = WOW_PROJECT_ID
@@ -188,8 +214,8 @@ end
 -- silently reports the zero-cost mana default.
 ------------------------------------------------------------
 
-if GetSpellPowerCost then
-    DataToColor.GetSpellPowerCost = GetSpellPowerCost
+if GetSpellPowerCost or (C_Spell and C_Spell.GetSpellPowerCost) then
+    DataToColor.GetSpellPowerCost = GetSpellPowerCost or C_Spell.GetSpellPowerCost
 elseif hasLongSpellInfo then
     -- Reused across calls: this runs per action bar slot on every
     -- ACTIONBAR_SLOT_CHANGED and the caller only reads it inside the loop.

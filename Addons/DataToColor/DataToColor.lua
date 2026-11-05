@@ -102,8 +102,8 @@ local GetContainerItemInfo = DataToColor.GetContainerItemInfo
 local GetRuneCooldown = GetRuneCooldown
 local GetRuneType = GetRuneType
 
-local UnitBuff = UnitBuff
-local UnitDebuff = UnitDebuff
+local UnitBuff = DataToColor.UnitBuff
+local UnitDebuff = DataToColor.UnitDebuff
 local UnitXP = UnitXP
 local UnitXPMax = UnitXPMax
 local UnitExists = UnitExists
@@ -123,7 +123,7 @@ local PickupContainerItem = DataToColor.PickupContainerItem
 local GetInventoryItemLink = GetInventoryItemLink
 local DeleteCursorItem = DeleteCursorItem
 local GetMerchantItemLink = GetMerchantItemLink
-local GetItemInfo = GetItemInfo
+local GetItemInfo = DataToColor.GetItemInfo
 local GetCoinTextureString = GetCoinTextureString
 local UseContainerItem = DataToColor.UseContainerItem
 
@@ -950,6 +950,9 @@ function DataToColor:CreateFrames()
     end
 
     local function Pixel(func, value, slot)
+        if issecretvalue and issecretvalue(value) then
+            error("Restricted game data in pixel " .. slot)
+        end
         if valueCache[slot] ~= value then
             valueCache[slot] = value
             local frame = frames[slot]
@@ -991,10 +994,10 @@ function DataToColor:CreateFrames()
 
     local function updateFrames()
         if not SETUP_SEQUENCE then
-            -- Keep both integrity markers present throughout normal mode,
-            -- including the initialization phase after leaving setup mode.
+            -- Commit the validity marker only after the entire update succeeds.
+            -- An API error or secret value must not leave partial data looking valid.
             Pixel(int, 0, 0)
-            Pixel(int, 2000001, NUMBER_OF_FRAMES - 1)
+            Pixel(int, 0, NUMBER_OF_FRAMES - 1)
 
             if globalTick >= initPhase then
             -- Ensure globalTime is past the C# FullReset threshold (Value <= 3)
@@ -1522,6 +1525,7 @@ function DataToColor:CreateFrames()
                 end
                 UpdateGlobalTime()
             end
+            Pixel(int, 2000001, NUMBER_OF_FRAMES - 1)
         end
 
         if SETUP_SEQUENCE then

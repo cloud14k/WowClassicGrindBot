@@ -73,6 +73,14 @@ public sealed partial class AddonConfigurator
                 return false;
             }
 
+            // The title replaces Lua identifiers in the addon source. Lua names
+            // cannot start with a digit even though digits are allowed later.
+            if (!char.IsAsciiLetter(Config.Title[0]))
+            {
+                logger.LogError("Config.Title must begin with an ASCII letter: '{Title}'", Config.Title);
+                return false;
+            }
+
             Config.Command = Config.Title.Equals("Twinkle14k", StringComparison.OrdinalIgnoreCase)
                 ? "tw14k"
                 : Config.Title.Trim().ToLower();
@@ -202,7 +210,7 @@ public sealed partial class AddonConfigurator
 
     private bool IsModernClassicClient()
     {
-        if (process.ClientProduct.Equals(StartupClientVersion.ForeverProductId, StringComparison.OrdinalIgnoreCase))
+        if (StartupClientVersion.IsForeverProduct(process.ClientProduct))
         {
             return true;
         }

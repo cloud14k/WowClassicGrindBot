@@ -46,10 +46,10 @@ public sealed record WowClientBuildInfo(string Product, string Version, int Buil
                 $"Could not resolve one active Product/Version from '{Path.Combine(clientRoot, ".build.info")}'. Configure Pathing:ForeverClientRoot to the installed Forever client with an unambiguous .build.info.");
         }
 
-        if (!string.Equals(info.Product, StartupClientVersion.ForeverProductId, StringComparison.OrdinalIgnoreCase))
+        if (!StartupClientVersion.IsForeverProduct(info.Product))
         {
             throw new InvalidDataException(
-                $"PathingAPI exp=forever requires Product '{StartupClientVersion.ForeverProductId}', but '{clientRoot}' reports '{info.Product}'.");
+                $"PathingAPI exp=forever requires a Forever product, but '{clientRoot}' reports '{info.Product}'.");
         }
 
         return info;

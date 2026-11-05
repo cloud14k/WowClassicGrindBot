@@ -15,7 +15,7 @@ local UseContainerItem = DataToColor.UseContainerItem
 local GetContainerItemInfo = DataToColor.GetContainerItemInfo
 local GetContainerNumSlots = DataToColor.GetContainerNumSlots
 local GetContainerItemLink = DataToColor.GetContainerItemLink
-local GetItemInfo = GetItemInfo
+local GetItemInfo = DataToColor.GetItemInfo
 local GetCoinTextureString = GetCoinTextureString
 
 local MERCHANT_SELLING = 9999997

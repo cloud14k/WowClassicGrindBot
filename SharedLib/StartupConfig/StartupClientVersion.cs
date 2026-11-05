@@ -5,6 +5,11 @@ namespace SharedLib;
 public sealed class StartupClientVersion
 {
     public const string ForeverProductId = "wow_cn_beta";
+    public const string ForeverLiveProductId = "wowf";
+
+    public static bool IsForeverProduct(string? product) =>
+        string.Equals(product, ForeverProductId, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(product, ForeverLiveProductId, StringComparison.OrdinalIgnoreCase);
 
     public ClientVersion Version { get; }
 
@@ -26,7 +31,7 @@ public sealed class StartupClientVersion
         Product = product?.Trim() ?? "";
         Build = build;
 
-        if (Product.Equals(ForeverProductId, StringComparison.OrdinalIgnoreCase))
+        if (IsForeverProduct(Product))
         {
             Version = ClientVersion.Forever;
             Path = "forever";

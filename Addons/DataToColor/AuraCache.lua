@@ -12,8 +12,8 @@ local Load = select(2, ...)
 local DataToColor = unpack(Load)
 
 -- Cache WoW API locally
-local UnitBuff = UnitBuff
-local UnitDebuff = UnitDebuff
+local UnitBuff = DataToColor.UnitBuff
+local UnitDebuff = DataToColor.UnitDebuff
 local UnitExists = UnitExists
 local UnitGUID = UnitGUID
 local GetTime = GetTime

@@ -35,7 +35,7 @@ local PickupContainerItem = DataToColor.PickupContainerItem
 local GetNumFriends = DataToColor.GetNumFriends
 local GetFriendInfo = DataToColor.GetFriendInfo
 
-local GetItemInfo = GetItemInfo
+local GetItemInfo = DataToColor.GetItemInfo
 local GetMoney = GetMoney
 local SendMail = SendMail
 local SetSendMailMoney = SetSendMailMoney

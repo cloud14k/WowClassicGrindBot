@@ -7,6 +7,7 @@
 @inject AddonConfigurator addonConfigurator
 @inject FrontendUpdate updater // TODO: this is a hack to instantiate this class
 @inject StartupClientVersion client
+@inject DataConfig dataConfig
 
 @implements IDisposable
 
@@ -39,6 +40,13 @@
 </style>
 
 <div class="container-fluid">
+    @if (client.IsForever && !System.IO.File.Exists(System.IO.Path.Join(dataConfig.ExpDbc, "spells.json")))
+    {
+        <div class="alert alert-warning" role="alert">
+            无限服数据尚未安装（缺少 @System.IO.Path.Join(dataConfig.ExpDbc, "spells.json")）。
+            可以继续插件配置，但数据与插件验证完成前不要启动自动运行。
+        </div>
+    }
     <div class="row">
         @if (AddonConfig.Exists() && FrameConfig.Exists())
         {

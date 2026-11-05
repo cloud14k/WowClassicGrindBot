@@ -20,6 +20,8 @@ internal static class P45Regression
     {
         CheckVersion(new Version(1, 60, 1, 70094), "wow_cn_beta", 70094,
             ClientVersion.Forever, "forever");
+        CheckVersion(new Version(1, 60, 1, 70790), "wowf", 70790,
+            ClientVersion.Forever, "forever");
         CheckVersion(new Version(1, 60, 1, 70094), "", null,
             ClientVersion.None, "unknown");
         CheckVersion(new Version(1, 15, 7, 0), "wow_classic", 11507,

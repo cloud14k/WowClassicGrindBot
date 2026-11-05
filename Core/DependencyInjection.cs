@@ -258,7 +258,7 @@ public static class DependencyInjection
         s.AddSingleton<IMailSettingsService, NullMailSettingsService>();
 
         // Required by MainLayout even in configuration mode
-        s.AddSingleton<SpellDB>();
+        s.AddSingleton(_ => SpellDB.EmptyForConfiguration());
         s.AddSingleton<IconDB>();
 
         return s;

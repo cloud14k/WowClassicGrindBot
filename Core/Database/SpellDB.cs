@@ -12,6 +12,11 @@ public sealed class SpellDB
 {
     public FrozenDictionary<int, Spell> Spells { get; }
 
+    // Configuration pages do not use spell data. Never use this in normal mode.
+    public static SpellDB EmptyForConfiguration() => new();
+
+    private SpellDB() => Spells = FrozenDictionary<int, Spell>.Empty;
+
     public SpellDB(DataConfig dataConfig)
     {
         Spell[] spells = DeserializeObject<Spell[]>(

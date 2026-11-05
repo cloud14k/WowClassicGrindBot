@@ -4,6 +4,7 @@ using SharedLib;
 
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Threading;
 
 #nullable enable
@@ -116,28 +117,59 @@ public sealed class WowProcess : IDisposable
             return Process.GetProcessById(processId);
         }
 
+        Process? fallback = null;
         Process[] processList = Process.GetProcesses();
         for (int i = 0; i < processList.Length; i++)
         {
             Process p = processList[i];
-            for (int j = 0; j < defaultProcessNames.Length; j++)
+            try
             {
-                if (defaultProcessNames[j].Contains(p.ProcessName, StringComparison.OrdinalIgnoreCase))
+                bool matches = Array.Exists(defaultProcessNames,
+                    name => string.Equals(name, p.ProcessName, StringComparison.OrdinalIgnoreCase));
+                if (!matches || string.IsNullOrWhiteSpace(WinAPI.ExecutablePath.Get(p)))
                 {
+                    p.Dispose();
+                    continue;
+                }
+
+                // Launcher/helper processes may share the executable name. Prefer a
+                // readable client with a window, but allow a client still starting up.
+                if (p.MainWindowHandle != IntPtr.Zero)
+                {
+                    fallback?.Dispose();
+                    for (int remaining = i + 1; remaining < processList.Length; remaining++)
+                        processList[remaining].Dispose();
                     return p;
                 }
+
+                if (fallback == null) fallback = p;
+                else p.Dispose();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or System.Management.ManagementException or UnauthorizedAccessException)
+            {
+                // A process can exit or deny access while the list is inspected.
+                p.Dispose();
             }
         }
 
-        return null;
+        return fallback;
     }
 
     private (string path, Version version, string product, int? build) GetProcessInfo()
     {
-        string path = WinAPI.ExecutablePath.Get(process)
-            ?? throw new NullReferenceException("Unable to identify World of Warcraft process path!");
+        string path = WinAPI.ExecutablePath.Get(process);
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new InvalidOperationException(
+                $"Unable to read executable path for World of Warcraft process pid={process.Id}. " +
+                "The process may have exited or access may have been denied.");
+        }
 
         var exePath = System.IO.Path.Join(path, process.ProcessName + ".exe");
+        if (!File.Exists(exePath))
+        {
+            throw new FileNotFoundException($"World of Warcraft executable was not found for pid={process.Id}.", exePath);
+        }
         FileVersionInfo info = FileVersionInfo.GetVersionInfo(exePath);
 
         if (info.FileMajorPart > 0)

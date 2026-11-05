@@ -33,7 +33,7 @@ local GetSpellCastTime = DataToColor.GetSpellCastTime
 local GetSpellBaseCooldown = GetSpellBaseCooldown
 local GetInventoryItemLink = GetInventoryItemLink
 local IsSpellInRange = IsSpellInRange
-local GetSpellInfo = GetSpellInfo
+local GetSpellInfo = DataToColor.GetSpellInfo
 local GetActionCooldown = GetActionCooldown
 local IsUsableItem = IsUsableItem or C_Item.IsUsableItem
 local IsUsableAction = IsUsableAction
@@ -49,7 +49,7 @@ local UnitIsGhost = UnitIsGhost
 local C_DeathInfo = C_DeathInfo
 local UnitAttackSpeed = UnitAttackSpeed
 local UnitRangedDamage = UnitRangedDamage
-local UnitBuff = UnitBuff
+local UnitBuff = DataToColor.UnitBuff
 
 local GameMenuFrame = GameMenuFrame
 local LootFrame = LootFrame
@@ -89,8 +89,8 @@ local GetMirrorTimerInfo = GetMirrorTimerInfo
 local IsMounted = IsMounted
 local IsInGroup = IsInGroup
 
-local IsAutoRepeatSpell = IsAutoRepeatSpell
-local IsCurrentSpell = IsCurrentSpell
+local IsAutoRepeatSpell = IsAutoRepeatSpell or (C_Spell and C_Spell.IsAutoRepeatSpell)
+local IsCurrentSpell = IsCurrentSpell or (C_Spell and C_Spell.IsCurrentSpell)
 local UnitIsVisible = UnitIsVisible
 local GetPetHappiness = GetPetHappiness
 
