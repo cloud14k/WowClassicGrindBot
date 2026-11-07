@@ -228,6 +228,18 @@ function DataToColor:InitBindingQueue()
     end
 end
 
+-- Re-send the current key map without changing bindings or rebuilding unrelated
+-- addon queues. This remains safe to request during combat.
+function DataToColor:ResendBindingQueue()
+    DataToColor.bindingQueue:clear()
+    bindingCache = {}
+    if DataToColor.InvalidateFrameCache then
+        DataToColor:InvalidateFrameCache(106)
+    end
+    DataToColor:InitBindingQueue()
+    DataToColor:Print("Current key bindings sent")
+end
+
 -- Checks for binding changes and pushes only changed bindings to the queue
 function DataToColor:CheckBindingChanges()
     for bindingId, index in pairs(BindingIndex) do

@@ -10,6 +10,14 @@ public sealed class NavmeshQueryOptions
     public const string Position = "Navmesh:Query";
 
     /// <summary>
+    /// Optional explicit pin to a previously baked Forever client build. The
+    /// selected cache is still fully validated against its own content-hash
+    /// manifest and all tile/coverage evidence. Leave unset to require the
+    /// currently running client's exact build.
+    /// </summary>
+    public int? ForeverCacheBuildOverride { get; set; }
+
+    /// <summary>
     /// Explicit local pilot opt-in. The operator pins a verified regional
     /// manifest and its source/target sets in configuration. Null retains the
     /// complete-continent WDT gate; a region never becomes a continent pack.

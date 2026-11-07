@@ -25,6 +25,9 @@ internal static class Test_GoalLiveness
 {
     public static void Run()
     {
+        StandalonePathSelection();
+        Test_ProbeBarReader.Run();
+        UnknownRangeIsNotClose();
         WaitDeadlines();
         PauseWaitingTick();
         RecoveryKeepsSearching();
@@ -36,6 +39,36 @@ internal static class Test_GoalLiveness
         SoftTargetRecovery();
         ControlledCastRecovery();
         Console.WriteLine("Goal liveness regression: PASS");
+    }
+
+    private static void StandalonePathSelection()
+    {
+        ClassConfiguration config = new()
+        {
+            PathFilename = "legacy.json",
+            OverridePathFilename = "old-override.json",
+            PathsFilenames = ["human-group.json", "undead-group.json"],
+            Paths = [new PathSettings { Requirements = ["Race:Human"] }]
+        };
+        config.UseStandalonePath("Undead/manual.json");
+        Assert(config.PathFilename == "Undead/manual.json" && config.OverridePathFilename == string.Empty &&
+            config.Paths.Length == 0 && config.PathsFilenames.Length == 0,
+            "A standalone path replaces grouped routes and their race requirements");
+        AssertThrows<ArgumentException>(() => config.UseStandalonePath(" "), "Blank standalone paths are rejected");
+    }
+
+    private static void UnknownRangeIsNotClose()
+    {
+        using Test_CombatRecovery.Fixture f = new();
+        f.Provider.Data[49] = 0;
+        Assert(!f.Player.MinRangeZero() && !f.Player.InCloseMeleeRange(),
+            "Missing range bounds do not imply the target is close");
+        f.Provider.Data[49] = 2000;
+        Assert(f.Player.MinRangeZero() && f.Player.InCloseMeleeRange(),
+            "A known 0-2 range remains close");
+        f.Provider.Data[49] = 5000;
+        Assert(f.Player.MinRangeZero() && !f.Player.InCloseMeleeRange() && f.Player.IsInMeleeRange(),
+            "A known 0-5 range remains melee but not close melee");
     }
 
     private static void PauseWaitingTick()

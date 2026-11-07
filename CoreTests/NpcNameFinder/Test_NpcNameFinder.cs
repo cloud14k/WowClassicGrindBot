@@ -79,7 +79,7 @@ internal sealed class Test_NpcNameFinder : IDisposable
         MockMouseOverReader mouseOverReader = new();
         MockGameMenuWindowShown gmws = new();
 
-        Wait wait = new(new(false), new());
+        Wait wait = new(new ManualResetEventSlim(false), new());
 
         WowProcessInput input = new(loggerFactory.CreateLogger<WowProcessInput>(), new(), process);
 

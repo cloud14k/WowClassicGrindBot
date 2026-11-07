@@ -43,14 +43,12 @@
         "Key": "3",
         "Requirements": [
           "TargetHealth%>20",
-          "LastMainHandMs<500",
           "Combo Point>1"
         ]
       },
       {
         "Name": "Sinister Strike",
-        "Key": "2",
-        "Requirement": "LastMainHandMs<500"
+        "Key": "2"
       },
       {
         "Name": "AutoAttack"

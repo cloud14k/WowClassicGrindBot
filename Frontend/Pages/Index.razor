@@ -91,33 +91,26 @@
                 <BotHeader ShowActiveGoal="false" Hide="@(botController.IsBotActive)" />
                 <ProfileSelectorComponent Hide="@(botController.IsBotActive)" />
 
-                @if (botController.ClassConfig == null)
+                @if (botController.ClassConfig == null || (!botController.IsBotActive && botController.ClassConfig.Mode != Mode.AttendedGrind))
                 {
-                    <PathSelectorComponent Hide="@(botController.IsBotActive)" />
+                    <PathSelectorComponent Hide="@(botController.IsBotActive)" Standalone="true" />
                 }
-                else if (!botController.IsBotActive && botController.ClassConfig!.Mode != Mode.AttendedGrind)
+                @if (botController.ClassConfig != null && !botController.IsBotActive &&
+                     botController.ClassConfig.Mode != Mode.AttendedGrind &&
+                     string.IsNullOrEmpty(botController.SelectedStandalonePath) && botController.ClassConfig.Paths.Length > 1)
                 {
-                    if (botController.ClassConfig!.Paths.Length > 1)
-                    {
-                        <Accordion>
-                            <AccordionItem Title="Override Paths">
-                                <Content>
-                                    @foreach (var pathSettings in botController.ClassConfig!.Paths)
-                                    {
-                                        <PathSelectorComponent Hide="@(botController.IsBotActive)"
-                                                               Target="@(pathSettings)"
-                                                               TargetIndex="@(Array.IndexOf(botController.ClassConfig!.Paths, pathSettings))" />
-                                    }
-                                </Content>
-                            </AccordionItem>
-                        </Accordion>
-                    }
-                    else if (botController.ClassConfig!.Paths.Length == 1)
-                    {
-                        <PathSelectorComponent Hide="@(botController.IsBotActive)"
-                                               Target="@(botController.ClassConfig!.Paths.First())"
-                                               TargetIndex="0" />
-                    }
+                    <Accordion>
+                        <AccordionItem Title="Override Paths">
+                            <Content>
+                                @foreach (var pathSettings in botController.ClassConfig.Paths)
+                                {
+                                    <PathSelectorComponent Hide="@(botController.IsBotActive)"
+                                                           Target="@(pathSettings)"
+                                                           TargetIndex="@(Array.IndexOf(botController.ClassConfig.Paths, pathSettings))" />
+                                }
+                            </Content>
+                        </AccordionItem>
+                    </Accordion>
                 }
 
                 <GoalsComponent />

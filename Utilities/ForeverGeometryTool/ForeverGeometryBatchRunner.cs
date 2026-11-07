@@ -8,6 +8,7 @@ using System.Text.Json.Nodes;
 using DotRecast.Core;
 using DotRecast.Detour;
 using DotRecast.Detour.Io;
+using DotRecast.Recast;
 using ForeverGeometryTool;
 using PPather.Navmesh;
 using SharedLib;
@@ -48,6 +49,9 @@ public sealed record ForeverGeometryPublicationResult(string StateFile, string M
 /// </summary>
 public static class ForeverGeometryBatchRunner
 {
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> LastStateSaveUtc = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly TimeSpan StateCheckpointInterval = TimeSpan.FromSeconds(15);
+
     public const string StateFormat = "wow-forever-geometry-batch-v1";
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -506,6 +510,111 @@ public static class ForeverGeometryBatchRunner
 
         if (seen.Count == 0) throw new InvalidDataException($"ADT list contains no coordinates: {path}");
         return seen.OrderBy(static adt => adt.Y).ThenBy(static adt => adt.X).ToArray();
+    }
+
+    /// <summary>Read-only independent validation entry for `batch-verify`.</summary>
+    public static (int TileX, int TileZ, float SimplificationError, string DnmSha256) RepairContourFailure(
+        string stateFile, int tileX, int tileZ)
+    {
+        string statePath = Path.GetFullPath(stateFile);
+        BatchState state = JsonSerializer.Deserialize<BatchState>(File.ReadAllText(statePath), JsonOptions)
+            ?? throw new InvalidDataException($"Batch state is empty or malformed: {statePath}");
+        BatchTileTask task = state.TileTasks.SingleOrDefault(item => item.TileX == tileX && item.TileZ == tileZ)
+            ?? throw new InvalidDataException($"Tile ({tileX},{tileZ}) is not part of the saved batch.");
+        if (task.Status != "failed" || task.FailureReason is null ||
+            !task.FailureReason.Contains("rcBuildContours: Bad outline", StringComparison.Ordinal) ||
+            state.SourceTasks.Any(static source => source.Status != "succeeded") ||
+            state.TileTasks.Any(item => item != task && item.Status is not ("succeeded" or "empty")))
+        {
+            throw new InvalidDataException("Contour repair only accepts one rcBuildContours Bad outline failure after all source ADTs and other tiles passed.");
+        }
+
+        string geometryPath = Path.GetFullPath(task.GeometryOutputPath);
+        if (!File.Exists(geometryPath) || HashFile(geometryPath) != task.GeometrySha256 ||
+            task.ConfigHash != state.SettingsHash)
+        {
+            throw new InvalidDataException("Failed tile geometry is missing, stale, or has a different settings identity.");
+        }
+
+        ForeverGeometryTile geometry = ReadTileGeometry(geometryPath);
+        BatchSourceTask[] contributors = task.SourceAdts.Select(pair => state.SourceTasks.Single(source =>
+            source.AdtX == pair[0] && source.AdtY == pair[1])).ToArray();
+        ValidateTileGeometryIdentity(geometry, state.MapId, tileX, tileZ,
+            state.ClientProduct!, state.ClientBuild, contributors);
+
+        NavmeshBakeOptions options = new()
+        {
+            AgentRadius = state.AgentRadius,
+            AgentMaxClimb = state.AgentMaxClimb,
+            WalkableSlope = state.WalkableSlope,
+            MinWorldZ = state.MinWorldZ.HasValue
+                ? new Dictionary<string, float?> { [state.Continent] = state.MinWorldZ.Value }
+                : [],
+        };
+        Exception? lastError = null;
+        (float SimplificationError, RcPartition Partition, int ContourFlags)[] fallbacks =
+        [
+            (1.8f, RcPartition.WATERSHED, 0),
+            (1.8f, RcPartition.MONOTONE, 0),
+            (1.2f, RcPartition.MONOTONE, 0),
+            (1.8f, RcPartition.LAYERS, 0),
+        ];
+        foreach (bool includeCollision in new[] { true, false })
+        {
+            foreach ((float simplificationError, RcPartition partition, int contourFlags) in fallbacks)
+            {
+                try
+                {
+                    RcConfig config = NavmeshTileBuilder.CreateConfig(NavmeshSettings.CellSize,
+                        partition, buildMeshDetail: true, bake: options,
+                        maxSimplificationError: simplificationError);
+                    NavmeshTileBakeResult result = NavmeshTileBuilder.BakeWithResult(
+                        geometry.ToTileGeometry(includeCollision), tileX, tileZ, new RcContext(), config, options, contourFlags);
+                    if (!result.HasNavmesh || result.PolygonCount <= 0)
+                    {
+                        throw new InvalidDataException($"Conservative contour fallback {simplificationError:R} produced no walkable polygons.");
+                    }
+
+                    string dnmRoot = Path.GetFullPath(state.DnmOutputDirectory);
+                    string dnmPath = Path.Combine(dnmRoot, $"tile_{tileX}_{tileZ}.dnm");
+                    WriteDnmAtomically(dnmPath, result.MeshData!);
+                    DnmSetVerification verification = ForeverGeometryBakeVerifier.VerifyDnmFiles(dnmRoot,
+                        [(tileX, tileZ)], requireExactFileSet: false);
+                    if (verification.TileCount != 1 || !verification.HeightQuerySucceeded ||
+                        !verification.ConnectedPathSucceeded)
+                    {
+                        File.Delete(dnmPath);
+                        throw new InvalidDataException($"Conservative contour fallback {simplificationError:R} failed DNM read-back, height, or path verification.");
+                    }
+
+                    task.Status = "succeeded";
+                    task.AttemptCount++;
+                    task.DnmOutputPath = dnmPath;
+                    task.DnmSha256 = HashFile(dnmPath);
+                    task.DnmReadbackSucceeded = true;
+                    task.HeightQuerySucceeded = verification.HeightQuerySucceeded;
+                    task.ConnectedPathSucceeded = verification.ConnectedPathSucceeded;
+                    task.EmptyNavmeshVerified = false;
+                    task.ContourSimplificationErrorOverride = simplificationError;
+                    task.PartitionOverride = partition.ToString();
+                    task.ContourFlagsOverride = contourFlags;
+                    task.CollisionExcludedFromBake = !includeCollision;
+                    task.FailureReason = null;
+                    task.UpdatedUtc = DateTimeOffset.UtcNow;
+                    state.Status = "running";
+                    state.FailureReason = null;
+                    state.FailedTaskCount = 0;
+                    SaveState(statePath, state);
+                    return (tileX, tileZ, simplificationError, task.DnmSha256);
+                }
+                catch (Exception ex) when (ex is InvalidDataException || ex.Message.Contains("rcBuildContours", StringComparison.Ordinal))
+                {
+                    lastError = ex;
+                }
+            }
+        }
+
+        throw new InvalidDataException($"Contour repair failed for tile ({tileX},{tileZ}) with collision included and excluded: {lastError?.Message}", lastError);
     }
 
     /// <summary>Read-only independent validation entry for `batch-verify`.</summary>
@@ -1032,21 +1141,22 @@ public static class ForeverGeometryBatchRunner
         string[][] activeRows = lines.Skip(1).Where(static line => !string.IsNullOrWhiteSpace(line))
             .Select(static line => line.Split('|'))
             .Where(fields => fields.Length > Math.Max(activeIndex, Math.Max(versionIndex, productIndex)) &&
-                             fields[activeIndex] == "1")
+                             fields[activeIndex] == "1" &&
+                             StartupClientVersion.IsForeverProduct(fields[productIndex]))
             .ToArray();
         if (activeRows.Length != 1)
         {
-            throw new InvalidDataException($"The Forever client .build.info has {activeRows.Length} active rows; exactly one is required.");
+            throw new InvalidDataException($"The Forever client .build.info has {activeRows.Length} active Forever product rows; exactly one is required.");
         }
 
         string product = activeRows[0][productIndex];
         string version = activeRows[0][versionIndex];
         string[] parts = version.Split('.');
-        if (!string.Equals(product, StartupClientVersion.ForeverProductId, StringComparison.OrdinalIgnoreCase) ||
+        if (!StartupClientVersion.IsForeverProduct(product) ||
             parts.Length < 2 || !int.TryParse(parts[^1], out int build) || build <= 0)
         {
             throw new InvalidDataException(
-                $"Batch sealing requires Product '{StartupClientVersion.ForeverProductId}' and a valid Build in .build.info; found '{product}' Version '{version}'.");
+                $"Batch sealing requires a recognized Forever product and a valid Build in .build.info; found '{product}' Version '{version}'.");
         }
 
         return (product, build);
@@ -1368,6 +1478,18 @@ public static class ForeverGeometryBatchRunner
             },
             tiles = records,
             empty_navmesh_tiles = emptyTiles,
+            tile_bake_overrides = state.TileTasks.Where(static task => task.ContourSimplificationErrorOverride.HasValue)
+                .Select(static task => new
+                {
+                    dt_tile_x = task.TileX,
+                    dt_tile_z = task.TileZ,
+                    reason = "rcBuildContours_bad_outline",
+                    max_simplification_error = task.ContourSimplificationErrorOverride!.Value,
+                    partition = task.PartitionOverride,
+                    contour_flags = task.ContourFlagsOverride,
+                    collision_excluded = task.CollisionExcludedFromBake,
+                    baseline_max_simplification_error = NavmeshSettings.MaxSimplificationError,
+                }).ToArray(),
         };
         WriteTextAtomically(Path.Combine(dnmRoot, "manifest.json"), JsonSerializer.Serialize(manifest, JsonOptions));
     }
@@ -1510,10 +1632,41 @@ public static class ForeverGeometryBatchRunner
 
     private static void SaveState(string path, BatchState state)
     {
-        state.UpdatedUtc = DateTimeOffset.UtcNow;
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        string fullPath = Path.GetFullPath(path);
+        bool terminal = state.Status is "failed" or "succeeded";
+        if (!terminal && LastStateSaveUtc.TryGetValue(fullPath, out DateTimeOffset lastSave) &&
+            now - lastSave < StateCheckpointInterval)
+        {
+            return;
+        }
+
+        state.UpdatedUtc = now;
         string temporary = path + ".partial";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(state, JsonOptions));
-        File.Move(temporary, path, overwrite: true);
+        string serialized = JsonSerializer.Serialize(state, JsonOptions);
+        Exception? lastError = null;
+        int[] delaysMilliseconds = [0, 100, 250, 500, 1000];
+        foreach (int delay in delaysMilliseconds)
+        {
+            if (delay > 0) Thread.Sleep(delay);
+            try
+            {
+                File.WriteAllText(temporary, serialized);
+                File.Move(temporary, fullPath, overwrite: true);
+                LastStateSaveUtc[fullPath] = DateTimeOffset.UtcNow;
+                return;
+            }
+            catch (IOException ex)
+            {
+                lastError = ex;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                lastError = ex;
+            }
+        }
+
+        throw new IOException($"Could not save batch checkpoint '{fullPath}' after retries.", lastError);
     }
 
     private static void RecordFailedBatch(string statePath, BatchState state, string outputRoot,
@@ -1664,6 +1817,10 @@ public static class ForeverGeometryBatchRunner
         public bool DnmReadbackSucceeded { get; set; }
         public bool HeightQuerySucceeded { get; set; }
         public bool ConnectedPathSucceeded { get; set; }
+        public float? ContourSimplificationErrorOverride { get; set; }
+        public string? PartitionOverride { get; set; }
+        public int? ContourFlagsOverride { get; set; }
+        public bool CollisionExcludedFromBake { get; set; }
         public int CrossTileLinkCount { get; set; }
         public string? FailureReason { get; set; }
         public long ElapsedMilliseconds { get; set; }

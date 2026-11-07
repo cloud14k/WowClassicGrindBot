@@ -37,7 +37,7 @@ public sealed partial class FrameConfigurator : IDisposable
 
     private const int MAX_HEIGHT = 25; // this one just arbitrary number for sanity check
     private const int INTERVAL = 500;
-    private const int MAX_WAIT_RETRIES = 10;
+    private const int CONFIG_MODE_TIMEOUT_MS = 5000;
 
     private readonly ILogger<FrameConfigurator> logger;
     private readonly WowProcess process;
@@ -46,6 +46,7 @@ public sealed partial class FrameConfigurator : IDisposable
     private readonly AddonConfigurator addonConfigurator;
     private readonly Wait wait;
     private readonly IAddonDataProvider reader;
+    private readonly ExecGameCommand command;
 
     private Thread? screenshotThread;
     private CancellationTokenSource cts = new();
@@ -53,6 +54,7 @@ public sealed partial class FrameConfigurator : IDisposable
     public DataFrameMeta DataFrameMeta { get; private set; } = DataFrameMeta.Empty;
 
     public DataFrame[] DataFrames { get; private set; } = Array.Empty<DataFrame>();
+    public ProbeLayout? Probe { get; private set; }
 
     public bool Saved { get; private set; }
     public bool AddonNotVisible { get; private set; }
@@ -61,14 +63,14 @@ public sealed partial class FrameConfigurator : IDisposable
 
     private Rectangle screenRect = Rectangle.Empty;
     private Size size = Size.Empty;
-    private int waitRetryCount;
+    private long configWaitStarted;
 
     public event Action? OnUpdate;
 
     public FrameConfigurator(ILogger<FrameConfigurator> logger, Wait wait,
         WowProcess process, IAddonDataProvider reader,
         IWowScreen screen, WowProcessInput input,
-        AddonConfigurator addonConfigurator)
+        AddonConfigurator addonConfigurator, ExecGameCommand command)
     {
         this.logger = logger;
         this.wait = wait;
@@ -77,6 +79,7 @@ public sealed partial class FrameConfigurator : IDisposable
         this.screen = screen;
         this.input = input;
         this.addonConfigurator = addonConfigurator;
+        this.command = command;
     }
 
     public void Dispose()
@@ -173,8 +176,8 @@ public sealed partial class FrameConfigurator : IDisposable
                     }
                     input.SetForegroundWindow();
                     wait.Fixed(INTERVAL);
-                    ToggleInGameConfiguration();
-                    waitRetryCount = 0;
+                    SetInGameConfiguration(true);
+                    configWaitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                     stage = Stage.WaitEnterConfigMode;
                 }
                 else
@@ -203,8 +206,7 @@ public sealed partial class FrameConfigurator : IDisposable
                     }
                     else
                     {
-                        waitRetryCount++;
-                        if (waitRetryCount >= MAX_WAIT_RETRIES)
+                        if (System.Diagnostics.Stopwatch.GetElapsedTime(configWaitStarted).TotalMilliseconds >= CONFIG_MODE_TIMEOUT_MS)
                         {
                             logger.LogError("Timeout waiting for config mode!");
                             stage = Stage.Reset;
@@ -252,6 +254,7 @@ public sealed partial class FrameConfigurator : IDisposable
                 }
 
                 DataFrames = FrameConfig.CreateFrames(DataFrameMeta, cropped);
+                Probe = ProbeLayout.TryLocate(screen.ScreenImage, out ProbeLayout layout) ? layout : null;
                 if (DataFrames.Length == DataFrameMeta.Count)
                 {
                     stage++;
@@ -271,8 +274,8 @@ public sealed partial class FrameConfigurator : IDisposable
                 {
                     logger.LogInformation("Exit configuration mode.");
                     input.SetForegroundWindow();
-                    ToggleInGameConfiguration();
-                    waitRetryCount = 0;
+                    SetInGameConfiguration(false);
+                    configWaitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                     stage = Stage.WaitReturnNormalMode;
                 }
                 else
@@ -299,8 +302,7 @@ public sealed partial class FrameConfigurator : IDisposable
                     }
                     else
                     {
-                        waitRetryCount++;
-                        if (waitRetryCount >= MAX_WAIT_RETRIES)
+                        if (System.Diagnostics.Stopwatch.GetElapsedTime(configWaitStarted).TotalMilliseconds >= CONFIG_MODE_TIMEOUT_MS)
                         {
                             logger.LogError("Unable to return normal mode!");
                             ResetConfigState();
@@ -332,6 +334,9 @@ public sealed partial class FrameConfigurator : IDisposable
                     logger.LogError(
                         "Unable to identify ClientVersion UnitRace and UnitClass! RawCell46={RawCell46} DataLength={DataLength}",
                         rawCell46, reader.Data.Length);
+                    string? frameError = FrameErrorDiagnostic.Read(screen.ScreenImage, DataFrames);
+                    if (frameError != null)
+                        logger.LogError("Addon frame error: {FrameError}", frameError);
                     stage = Stage.Reset;
 
                     if (auto)
@@ -359,6 +364,7 @@ public sealed partial class FrameConfigurator : IDisposable
 
         DataFrameMeta = DataFrameMeta.Empty;
         DataFrames = Array.Empty<DataFrame>();
+        Probe = null;
 
         reader.InitFrames(DataFrames);
         wait.Update();
@@ -436,7 +442,8 @@ public sealed partial class FrameConfigurator : IDisposable
         }
 
         screen.GetRectangle(out Rectangle rect);
-        FrameConfig.Save(rect, version, DataFrameMeta, DataFrames);
+        FrameConfig.Save(rect, version, DataFrameMeta, DataFrames, Probe);
+        if (screen is IProbeCapture capture) capture.ConfigureProbe(Probe);
         logger.LogInformation("Frame configuration was successful! Configuration saved!");
         Saved = true;
 
@@ -462,10 +469,12 @@ public sealed partial class FrameConfigurator : IDisposable
         FrameConfig.Delete();
     }
 
-    private void ToggleInGameConfiguration()
+    private void SetInGameConfiguration(bool enabled)
     {
-        // Press SHIFT-PAGEUP to trigger the addon's configured CUSTOM_CONFIG command.
-        input.PressRandomWithModifier(ConsoleKey.PageUp, ModifierKey.Shift, 50);
+        string name = addonConfigurator.Config.Command;
+        if (string.IsNullOrWhiteSpace(name))
+            throw new InvalidOperationException("Addon command is not configured.");
+        command.Run($"/{name} {(enabled ? "on" : "off")}");
     }
 
     public bool TryResolveRaceAndClass(out UnitRace race, out UnitClass @class, out ClientVersion version)

@@ -13,9 +13,10 @@ local DataToColor = unpack(Load)
 -- default here; DataToColor.lua reassigns the same value from FRAME_CHANGE_RATE.
 DataToColor.QUEUE_SEPARATOR_TICK_LIFETIME = 5
 -- A captured frame can advance GlobalTime by several addon ticks. Repeat
--- counted-queue headers so the reader cannot miss the batch start while the
--- addon is leaving the flush init phase.
-DataToColor.QUEUE_HEADER_REPEAT_COUNT = 8
+-- counted-queue headers long enough to survive slow or jittery client capture.
+-- Each repeat is separated by QUEUE_SEPARATOR_TICK_LIFETIME, so 8 repeats only
+-- kept the batch header visible for about a second and could be missed entirely.
+DataToColor.QUEUE_HEADER_REPEAT_COUNT = 40
 
 local GetTime = GetTime
 local next = next

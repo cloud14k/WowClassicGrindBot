@@ -26,6 +26,7 @@ internal sealed class Program
     private static readonly Dictionary<ClientVersion, string> VersionBuilds = new()
     {
         { ClientVersion.SoM, "1.15.8.63829" },      // Season of Discovery / SoM
+        { ClientVersion.Forever, "1.60.1.70790" },  // Forever (override for newer client builds)
         { ClientVersion.TBC, "2.5.4.44833" },       // TBC Classic
         { ClientVersion.Wrath, "3.4.5.63697" },     // WotLK Classic
         { ClientVersion.Cata, "4.4.2.60895" },      // Cataclysm Classic

@@ -56,7 +56,7 @@ public sealed class StopMoving : IDisposable
         {
             input.SetKeyState(input.BackwardKey, false, true);
         }
-        else // moving by interact key
+        else if (!token.IsCancellationRequested) // moving by interact key
         {
             input.PressFixed(input.ForwardKey, Random.Shared.Next(2, 5), token);
         }

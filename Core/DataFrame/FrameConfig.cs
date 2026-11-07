@@ -68,9 +68,9 @@ public static class FrameConfig
         return DataFrameMeta.Empty;
     }
 
-    public static void Save(Rectangle rect, Version addonVersion, DataFrameMeta meta, DataFrame[] dataFrames)
+    public static void Save(Rectangle rect, Version addonVersion, DataFrameMeta meta, DataFrame[] dataFrames, ProbeLayout? probe = null)
     {
-        DataFrameConfig config = new(FrameConfigMeta.Version, addonVersion, rect, meta, dataFrames);
+        DataFrameConfig config = new(FrameConfigMeta.Version, addonVersion, rect, meta, dataFrames, probe);
 
         string json = JsonConvert.SerializeObject(config);
         File.WriteAllText(FrameConfigMeta.DefaultFilename, json);

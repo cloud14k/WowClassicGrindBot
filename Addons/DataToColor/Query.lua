@@ -28,19 +28,22 @@ local UnitGUID = UnitGUID
 
 local GetActionInfo = GetActionInfo
 local GetMacroSpell = GetMacroSpell
+local GetItemSpell = (C_Item and C_Item.GetItemSpell) or GetItemSpell
 local GetSpellPowerCost = DataToColor.GetSpellPowerCost
 local GetSpellCastTime = DataToColor.GetSpellCastTime
 local GetSpellBaseCooldown = GetSpellBaseCooldown
 local GetInventoryItemLink = GetInventoryItemLink
 local IsSpellInRange = IsSpellInRange
+local C_Spell_IsSpellInRange = C_Spell and C_Spell.IsSpellInRange
+local issecretvalue = issecretvalue
 local GetSpellInfo = DataToColor.GetSpellInfo
 local GetActionCooldown = GetActionCooldown
-local IsUsableItem = IsUsableItem or C_Item.IsUsableItem
+local IsUsableItem = (C_Item and C_Item.IsUsableItem) or IsUsableItem
 local IsUsableAction = IsUsableAction
 local IsCurrentAction = IsCurrentAction
 local IsAutoRepeatAction = IsAutoRepeatAction
 
-local IsUsableSpell = IsUsableSpell or C_Spell.IsUsableSpell
+local IsUsableSpell = (C_Spell and C_Spell.IsSpellUsable) or IsUsableSpell
 
 local GetNumSkillLines = GetNumSkillLines
 local GetSkillLineInfo = GetSkillLineInfo
@@ -89,15 +92,17 @@ local GetMirrorTimerInfo = GetMirrorTimerInfo
 local IsMounted = IsMounted
 local IsInGroup = IsInGroup
 
-local IsAutoRepeatSpell = IsAutoRepeatSpell or (C_Spell and C_Spell.IsAutoRepeatSpell)
-local IsCurrentSpell = IsCurrentSpell or (C_Spell and C_Spell.IsCurrentSpell)
+local IsAutoRepeatSpell = (C_Spell and C_Spell.IsAutoRepeatSpell) or IsAutoRepeatSpell
+local IsCurrentSpell = (C_Spell and C_Spell.IsCurrentSpell) or IsCurrentSpell
 local UnitIsVisible = UnitIsVisible
 local GetPetHappiness = GetPetHappiness
 
 local ammoSlot = GetInventorySlotInfo("AmmoSlot")
 
 local spellRangeNameCache = {}
+local spellRangeIdentifierCache = {}
 local spellRangeUnitNameCache = {}
+local spellRangeUnitIdentifierCache = {}
 
 local cachedPetName = nil
 local petNameDirty = true
@@ -445,7 +450,12 @@ end
 function DataToColor:CastingInfoSpellId(unitId)
     local _, _, _, startTime, endTime, _, _, _, spellID = DataToColor.UnitCastingInfo(unitId)
 
+    if issecretvalue and issecretvalue(spellID) then return spellID end
     if spellID then
+        if unitId == DataToColor.C.unitPlayer and issecretvalue then
+            if issecretvalue(startTime) then return startTime end
+            if issecretvalue(endTime) then return endTime end
+        end
         if unitId == DataToColor.C.unitPlayer and startTime ~= DataToColor.lastCastStartTime then
             DataToColor.lastCastStartTime = startTime
             DataToColor.lastCastEndTime = endTime
@@ -456,7 +466,12 @@ function DataToColor:CastingInfoSpellId(unitId)
     end
 
     local _, _, _, startTime, endTime, _, _, spellID = DataToColor.UnitChannelInfo(unitId)
+    if issecretvalue and issecretvalue(spellID) then return spellID end
     if spellID then
+        if unitId == DataToColor.C.unitPlayer and issecretvalue then
+            if issecretvalue(startTime) then return startTime end
+            if issecretvalue(endTime) then return endTime end
+        end
         if unitId == DataToColor.C.unitPlayer and startTime ~= DataToColor.lastCastStartTime then
             DataToColor.lastCastStartTime = startTime
             DataToColor.lastCastEndTime = endTime
@@ -586,15 +601,31 @@ function DataToColor:PopulateSpellInRangeNames()
     for i = 1, #S.spellInRangeTarget do
         local spellIconId = S.spellInRangeTarget[i]
         local spellId = S.playerSpellBookIconToId[spellIconId] or spellIconId
+        spellRangeIdentifierCache[i] = spellId
         spellRangeNameCache[i] = GetSpellInfo(spellId)
     end
     for i = 1, #S.spellInRangeUnit do
         local data = S.spellInRangeUnit[i]
         local spellId = S.playerSpellBookIconToId[data[1]]
+        spellRangeUnitIdentifierCache[i] = spellId
         if spellId then
             spellRangeUnitNameCache[i] = GetSpellInfo(spellId)
         end
     end
+end
+
+local function IsUnitInSpellRange(spellIdentifier, spellName, unit)
+    if C_Spell_IsSpellInRange and spellIdentifier then
+        local inRange = C_Spell_IsSpellInRange(spellIdentifier, unit)
+        if issecretvalue and issecretvalue(inRange) then
+            return false
+        end
+        if inRange ~= nil then
+            return inRange == true or inRange == 1
+        end
+    end
+    return IsSpellInRange ~= nil and spellName ~= nil and
+        IsSpellInRange(spellName, unit) == 1
 end
 
 function DataToColor:InvalidatePetNameCache()
@@ -606,10 +637,9 @@ function DataToColor:areSpellsInRange()
     local targetCount = #DataToColor.S.spellInRangeTarget
     for i = 1, targetCount do
         local spellName = spellRangeNameCache[i]
-        if spellName then
-            if IsSpellInRange(spellName, DataToColor.C.unitTarget) == 1 then
-                inRange = inRange + (2 ^ (i - 1))
-            end
+        if IsUnitInSpellRange(spellRangeIdentifierCache[i], spellName,
+            DataToColor.C.unitTarget) then
+            inRange = inRange + (2 ^ (i - 1))
         end
     end
 
@@ -617,7 +647,7 @@ function DataToColor:areSpellsInRange()
         local data = DataToColor.S.spellInRangeUnit[i]
         local spellName = spellRangeUnitNameCache[i]
         local unit = data[2]
-        if spellName and IsSpellInRange(spellName, unit) == 1 then
+        if IsUnitInSpellRange(spellRangeUnitIdentifierCache[i], spellName, unit) then
             inRange = inRange + (2 ^ (targetCount + i - 1))
         end
     end
@@ -637,6 +667,9 @@ function DataToColor:areSpellsInRange()
 end
 
 local function NormalizeUsable(usable, notEnough)
+  if issecretvalue and (issecretvalue(usable) or issecretvalue(notEnough)) then
+    return nil, nil
+  end
   -- Classic/vanilla style: usable = 1/nil, notEnough = 1/nil
   if usable == 1 then usable = true end
   if usable == nil then usable = false end
@@ -649,7 +682,9 @@ end
 
 local function GetActionSpellGcdMs(spellId)
   if not spellId then return 0 end
+  if not GetSpellBaseCooldown then return 1500 end
   local base = select(2, GetSpellBaseCooldown(spellId))
+  if issecretvalue and issecretvalue(base) then return nil end
   return base or 1500 -- legacy fallback you already used
 end
 
@@ -658,6 +693,9 @@ function DataToColor:isActionUseable(min, max)
   local isUsableBits = 0
   for slot = min, max do
     local start, duration, enabled = GetActionCooldown(slot)
+    if issecretvalue and (issecretvalue(start) or issecretvalue(duration) or issecretvalue(enabled)) then
+      return 16777215 -- unknown: the consumer must not interpret this as usable bits
+    end
 
     local actionType, id, _ = GetActionInfo(slot)
 
@@ -665,7 +703,11 @@ function DataToColor:isActionUseable(min, max)
     local gcdMs = 0
 
     if actionType == "spell" then
-      usable, notEnough = IsUsableSpell(id)
+      if IsUsableSpell then
+        usable, notEnough = IsUsableSpell(id)
+      else
+        usable, notEnough = IsUsableAction(slot)
+      end
       usable, notEnough = NormalizeUsable(usable, notEnough)
 
       if DataToColor.S.playerSpellBookId and DataToColor.S.playerSpellBookId[id] then
@@ -681,7 +723,11 @@ function DataToColor:isActionUseable(min, max)
     elseif actionType == "macro" then
       local macroSpell = GetMacroSpell(id)
       if macroSpell then
-        usable, notEnough = IsUsableSpell(macroSpell)
+        if IsUsableSpell then
+          usable, notEnough = IsUsableSpell(macroSpell)
+        else
+          usable, notEnough = IsUsableAction(slot)
+        end
         usable, notEnough = NormalizeUsable(usable, notEnough)
 
         if DataToColor.S.playerSpellBookId and DataToColor.S.playerSpellBookId[macroSpell] then
@@ -702,6 +748,8 @@ function DataToColor:isActionUseable(min, max)
       local u, ne = IsUsableAction(slot)
       usable, notEnough = NormalizeUsable(u, ne)
     end
+
+    if usable == nil or gcdMs == nil then return 16777215 end
 
     -- 'Red question mark' guard (134400) stays
     local texture = DataToColor:GetActionTexture(slot)
@@ -854,11 +902,15 @@ end
 
 function DataToColor:getMeleeAttackSpeed(unit)
     local main, off = UnitAttackSpeed(unit)
+    if issecretvalue and (issecretvalue(main) or issecretvalue(off)) then
+        return 16777215 -- unknown, not an attack speed
+    end
     return 10000 * floor((off or 0) * 100) + floor((main or 0) * 100)
 end
 
 function DataToColor:getUnitRangedDamage(unit)
     local speed = UnitRangedDamage(unit)
+    if issecretvalue and issecretvalue(speed) then return 16777215 end
     return floor((speed or 0) * 100)
 end
 

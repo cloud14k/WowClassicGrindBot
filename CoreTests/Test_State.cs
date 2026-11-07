@@ -12,6 +12,7 @@ using System;
 using System.Diagnostics;
 using System.Numerics;
 using System.Threading;
+using SixLabors.ImageSharp.Advanced;
 
 namespace CoreTests;
 
@@ -165,6 +166,57 @@ internal static class Test_State
 
             Pass("Addon GlobalTime", $"{addonReader.GlobalTime.Value}");
 
+            bool restrictedData = AddonReader.HasRestrictedVitals(provider.Data) ||
+                AddonReader.HasRestrictedActions(provider.Data) ||
+                AddonReader.HasRestrictedCasts(provider.Data) ||
+                AddonReader.HasRestrictedAuras(provider.Data);
+            if (restrictedData)
+            {
+                bool restrictedVitals = AddonReader.HasRestrictedVitals(provider.Data);
+                if (!WaitForRestrictedPosition(
+                        screen, provider, addonReader, playerReader, bits, loadedFrames,
+                        environment.Cancellation.Token,
+                        out string positionReason))
+                {
+                    Fail("Live position data", positionReason);
+                    PrintResult(false);
+                    return;
+                }
+
+                Pass("Addon Data Updating",
+                    $"GlobalTime={addonReader.GlobalTime.Value}; frame updates, while DataReady is withheld for restricted combat data");
+                Console.WriteLine($"Restricted addon fields: {addonReader.IncompleteReason}");
+                Console.WriteLine(restrictedVitals
+                    ? "Vital data: INFO (Unavailable; restricted by the Forever client)"
+                    : "Vital data: INFO (Omitted while restricted frames prevent full reader updates)");
+
+                bool positionValid = TryValidateRestrictedPosition(playerReader, out string restrictedPositionReason);
+                if (positionValid)
+                    Pass("Player Position", "Map coordinates, direction, and UIMapId are valid; height is unavailable");
+                else
+                    Fail("Player Position", restrictedPositionReason);
+
+                bool restrictedClassValid = IsValidPlayerClass(playerReader.Class);
+                bool restrictedRaceValid = IsValidPlayerRace(playerReader.Race);
+                if (restrictedClassValid) Pass("Player Class", playerReader.Class.ToString());
+                else Fail("Player Class", $"Invalid value {playerReader.Class}.");
+                if (restrictedRaceValid) Pass("Player Race", playerReader.Race.ToString());
+                else Fail("Player Race", $"Invalid value {playerReader.Race}.");
+
+                bool partialPreflightPassed = positionValid && restrictedClassValid && restrictedRaceValid;
+                PrintResult(partialPreflightPassed);
+                if (partialPreflightPassed)
+                {
+                    if (watch)
+                        WatchState(screen, addonReader, playerReader, bits, environment.Cancellation,
+                            provider, restrictedData: true);
+                    else
+                        DumpRestrictedState(process, addonReader, playerReader, bits);
+                    Environment.ExitCode = 0;
+                }
+                return;
+            }
+
             bool dataReady = WaitForDataReadyAndPlayerIdentity(
                 screen, addonReader, playerReader, environment.Cancellation.Token);
 
@@ -172,6 +224,24 @@ internal static class Test_State
             {
                 Fail("Addon Data Updating",
                     $"DataReady={addonReader.DataReady.IsSet}, GlobalTime={addonReader.GlobalTime.Value} after {PreflightTimeoutMs} ms.");
+                if (AddonReader.HasRestrictedVitals(provider.Data))
+                    Fail("Vital data", "Player, target, pet or focus health/resource contains restricted values.");
+                if (AddonReader.HasRestrictedActions(provider.Data))
+                    Fail("Action data", "One or more action usability or attack speed values are restricted.");
+                if (AddonReader.HasRestrictedCasts(provider.Data))
+                    Fail("Cast data", "Player or target cast information is restricted.");
+                if (AddonReader.HasRestrictedAuras(provider.Data))
+                    Fail("Aura data", "Aura data has been observed as restricted in this addon session.");
+                SpellBookReader spells = services.GetRequiredService<SpellBookReader>();
+                KeyBindingsReader keys = services.GetRequiredService<KeyBindingsReader>();
+                ActionBarTextureReader textures = services.GetRequiredService<ActionBarTextureReader>();
+                Console.WriteLine($"Read-only queues: spells={spells.ReceivedCount}/{spells.ExpectedCount}, " +
+                    $"bindings={keys.ReceivedCount}/{keys.ExpectedCount}, textures={textures.ReceivedCount}/{textures.ExpectedCount}.");
+                if (screen is IProbeCapture capture && capture.ProbeObservation is { } sample)
+                {
+                    static string Show(float? x) => x.HasValue ? $"{x.Value * 100:F1}%" : "unknown";
+                    Console.WriteLine($"Visual estimates: health={Show(sample.Health)}, power={Show(sample.Power)}, target={Show(sample.Target)} (target identity unverified)");
+                }
                 if (!IsValidPlayerClass(playerReader.Class))
                     Fail("Player Class", $"Invalid value {playerReader.Class}; addon data is not ready.");
                 if (!IsValidPlayerRace(playerReader.Race))
@@ -259,6 +329,25 @@ internal static class Test_State
             $"GlobalTime did not change during {PreflightTimeoutMs} ms. " +
             "Possible causes: DataToColor addon is not running, frame coordinates are wrong, " +
             "screen capture cannot read addon data, WoW UI scale/resolution differs, or the addon is not initialized.";
+        if (screen is IAddonDataProvider provider &&
+            (AddonReader.HasRestrictedVitals(provider.Data) || AddonReader.HasRestrictedActions(provider.Data) || AddonReader.HasRestrictedAuras(provider.Data) || AddonReader.HasRestrictedCasts(provider.Data)))
+        {
+            string[] cells = Array.ConvertAll(new[] { 10, 11, 12, 13, 14, 15, 18, 19, 38, 39, 89, 90 },
+                i => provider.Data[i] == 16777215 ? i.ToString() : "");
+            reason = "The addon frame is present but contains restricted vital cells: " +
+                string.Join(",", Array.FindAll(cells, s => s.Length > 0)) + ".";
+            if (AddonReader.HasRestrictedActions(provider.Data)) reason += " Action usability is also unknown.";
+            if (AddonReader.HasRestrictedAuras(provider.Data)) reason += " Aura data is also unknown.";
+            if (AddonReader.HasRestrictedCasts(provider.Data)) reason += " Cast data is also unknown.";
+            if (screen is IProbeCapture capture && capture.ProbeObservation is { } probe)
+            {
+                static string Format(float? value) => value.HasValue ? $"{value.Value * 100:F1}%" : "unknown";
+                reason += $" Visual probe (unverified): health={Format(probe.Health)}, power={Format(probe.Power)}, target={Format(probe.Target)}.";
+            }
+        }
+        if (GameTestEnvironment.TryLoadFrameConfig(out DataFrame[] frames, out _) &&
+            FrameErrorDiagnostic.Read(screen.ScreenImage, frames) is { } frameError)
+            reason += $" Addon frame error: {frameError}";
         return false;
     }
 
@@ -292,6 +381,117 @@ internal static class Test_State
         }
 
         return false;
+    }
+
+    private static bool WaitForRestrictedPosition(
+        IWowScreen screen,
+        IAddonDataProvider provider,
+        AddonReader addonReader,
+        PlayerReader playerReader,
+        AddonBits bits,
+        DataFrame[] frames,
+        CancellationToken token,
+        out string reason)
+    {
+        Stopwatch timer = Stopwatch.StartNew();
+        int lastClock = -1;
+        while (timer.ElapsedMilliseconds < PreflightTimeoutMs && !token.IsCancellationRequested)
+        {
+            try
+            {
+                screen.Update();
+                var image = screen.ScreenImage;
+                if (frames.Length < 2 || (uint)frames[0].X >= image.Width || (uint)frames[0].Y >= image.Height ||
+                    (uint)frames[^1].X >= image.Width || (uint)frames[^1].Y >= image.Height)
+                {
+                    reason = "Frame configuration is outside the captured screen.";
+                    return false;
+                }
+
+                var first = image.DangerousGetPixelRowMemory(frames[0].Y).Span[frames[0].X];
+                var last = image.DangerousGetPixelRowMemory(frames[^1].Y).Span[frames[^1].X];
+                if ((first.R | first.G | first.B) != 0 ||
+                    ((last.R << 16) | (last.G << 8) | last.B) != 2000001)
+                {
+                    reason = "Addon frame markers are invalid.";
+                    return false;
+                }
+
+                addonReader.Update();
+                int clock = addonReader.GlobalTime.Value;
+                if (clock > 0 && clock != lastClock)
+                {
+                    lastClock = clock;
+                    playerReader.UpdatePositionIdentity(provider);
+                    bits.Update(provider);
+                    if (TryValidateRestrictedPosition(playerReader, out _))
+                    {
+                        reason = string.Empty;
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                reason = $"Could not read restricted live position data: {ex.Message}";
+                return false;
+            }
+
+            token.WaitHandle.WaitOne(50);
+        }
+
+        reason = $"No valid advancing position frame after {PreflightTimeoutMs} ms (UIMapId={playerReader.UIMapId.Value}).";
+        return false;
+    }
+
+    private static bool TryValidateRestrictedPosition(PlayerReader playerReader, out string reason)
+    {
+        int uiMapId = playerReader.UIMapId.Value;
+        float mapX = playerReader.MapX;
+        float mapY = playerReader.MapY;
+        float direction = playerReader.Direction;
+        Vector3 world = playerReader.WorldPos;
+        if (uiMapId <= 0 || !float.IsFinite(mapX) || mapX is < 0 or > 100 ||
+            !float.IsFinite(mapY) || mapY is < 0 or > 100 ||
+            !float.IsFinite(direction) || direction is < 0 or > 6.284f ||
+            !float.IsFinite(world.X) || !float.IsFinite(world.Y) ||
+            (world.X == 0 && world.Y == 0))
+        {
+            reason = $"Invalid position: UIMapId={uiMapId}, map=({mapX},{mapY}), direction={direction}, world=({world.X},{world.Y}).";
+            return false;
+        }
+
+        reason = string.Empty;
+        return true;
+    }
+
+    private static void DumpRestrictedState(
+        WowProcess process,
+        AddonReader addonReader,
+        PlayerReader playerReader,
+        AddonBits bits)
+    {
+        Vector3 world = playerReader.WorldPos;
+        Console.WriteLine("=== WoW State (restricted client data) ===");
+        Console.WriteLine($"Game Connected: {process.IsRunning}");
+        Console.WriteLine($"Client Version: {playerReader.Version}");
+        Console.WriteLine($"Class: {playerReader.Class}");
+        Console.WriteLine($"Race: {playerReader.Race}");
+        Console.WriteLine($"UIMapId: {playerReader.UIMapId.Value}");
+        Console.WriteLine($"MapX: {playerReader.MapX:F4}");
+        Console.WriteLine($"MapY: {playerReader.MapY:F4}");
+        Console.WriteLine($"WorldPos X: {world.X:F4}");
+        Console.WriteLine($"WorldPos Y: {world.Y:F4}");
+        Console.WriteLine("WorldPos Z: unavailable (not supplied by the addon)");
+        Console.WriteLine($"Direction: {playerReader.Direction:F4}");
+        Console.WriteLine("Health and resource values: unavailable while restricted addon data is active");
+        Console.WriteLine($"Combat: {bits.Combat()}");
+        Console.WriteLine($"Moving: {bits.Moving()}");
+        Console.WriteLine($"Mounted: {bits.Mounted()}");
+        Console.WriteLine($"Falling: {bits.Falling()}");
+        Console.WriteLine($"Dead: {bits.Dead()}");
+        Console.WriteLine($"DataReady: {addonReader.DataReady.IsSet} (withheld because some client fields are restricted)");
+        Console.WriteLine($"Addon GlobalTime: {addonReader.GlobalTime.Value}");
     }
 
     private static void DumpState(
@@ -339,7 +539,9 @@ internal static class Test_State
         AddonReader addonReader,
         PlayerReader playerReader,
         AddonBits bits,
-        CancellationTokenSource cts)
+        CancellationTokenSource cts,
+        IAddonDataProvider? provider = null,
+        bool restrictedData = false)
     {
         Console.WriteLine("=== WoW State Watch ===");
         Console.WriteLine("Watching live state every 200ms. Press Ctrl+C to exit.");
@@ -376,8 +578,13 @@ internal static class Test_State
                     // Keep the same refresh order as BotController.AddonThread().
                     screen.Update();
                     addonReader.Update();
+                    if (restrictedData && provider is not null)
+                    {
+                        playerReader.UpdatePositionIdentity(provider);
+                        bits.Update(provider);
+                    }
                     previousLineLength = WriteWatchLine(
-                        playerReader, bits, previousLineLength, watchRow);
+                        playerReader, bits, previousLineLength, watchRow, restrictedData);
                 }
                 catch (Exception ex)
                 {
@@ -407,8 +614,36 @@ internal static class Test_State
         PlayerReader playerReader,
         AddonBits bits,
         int previousLineLength,
-        int watchRow)
+        int watchRow,
+        bool restrictedData = false)
     {
+        if (restrictedData)
+        {
+            string restrictedLine =
+                $"X={playerReader.MapX:F4} Y={playerReader.MapY:F4} Z=unknown " +
+                $"Dir={playerReader.Direction:F2} HP=unavailable Target=unverified " +
+                $"Combat={bits.Combat()} Moving={bits.Moving()} Mounted={bits.Mounted()} " +
+                $"Falling={bits.Falling()} Dead={bits.Dead()}";
+
+            if (Console.IsOutputRedirected)
+            {
+                Console.WriteLine(restrictedLine);
+                return restrictedLine.Length;
+            }
+
+            TrySetCursorPosition(0, watchRow);
+            int restrictedWidth = GetConsoleWidth();
+            string restrictedDisplay = restrictedWidth > 1 && restrictedLine.Length >= restrictedWidth
+                ? restrictedLine[..(restrictedWidth - 1)]
+                : restrictedLine;
+            int restrictedClearLength = restrictedWidth > 1
+                ? restrictedWidth - 1
+                : Math.Max(previousLineLength, restrictedDisplay.Length);
+            Console.Write($"\r{restrictedDisplay.PadRight(restrictedClearLength)}");
+            Console.Out.Flush();
+            return restrictedDisplay.Length;
+        }
+
         bool hasTarget = bits.Target();
         string target = hasTarget
             ? $"Target=True TargetId={playerReader.TargetId} TargetHP={playerReader.TargetHealthPercent()}%"

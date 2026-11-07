@@ -337,3 +337,9 @@ CoreTests/routegen-out/
 
 # Local offline-map experiments and their generated data
 /tmp/
+
+# Generated pathing fixtures and caches produced by local BaoServer runs
+/BaoServer/tmp/
+
+# Local movement calibration profiles
+/BaoServer/moveto-*.json

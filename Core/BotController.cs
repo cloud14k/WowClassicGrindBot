@@ -63,6 +63,7 @@ public sealed partial class BotController : IBotController, IDisposable
 
     public string SelectedClassFilename { get; private set; } = string.Empty;
     public Dictionary<int, string> SelectedPathFilename { get; private set; } = [];
+    public string SelectedStandalonePath { get; private set; } = string.Empty;
     public ClassConfiguration? ClassConfig { get; private set; }
     public GoapAgent? GoapAgent { get; private set; }
     public RouteInfo? RouteInfo { get; private set; }
@@ -473,6 +474,12 @@ public sealed partial class BotController : IBotController, IDisposable
         if (GoapAgent == null)
             return;
 
+        if (active && !addonReader.CanRunBot)
+        {
+            logger.LogWarning("Cannot start bot: {Reason}.", addonReader.BotReadinessReason);
+            return;
+        }
+
         GoapAgent.Active = active;
         StatusChanged?.Invoke();
     }
@@ -491,7 +498,7 @@ public sealed partial class BotController : IBotController, IDisposable
         StatusChanged?.Invoke();
     }
 
-    private bool InitialiseFromFile(string classFile, Dictionary<int, string> pathFiles)
+    private bool InitialiseFromFile(string classFile, Dictionary<int, string> pathFiles, string? standalonePath = null)
     {
         if (GoapAgent?.Active == true)
             SetBotActive(false);
@@ -500,6 +507,8 @@ public sealed partial class BotController : IBotController, IDisposable
         try
         {
             var tryLoadConfig = ReadClassConfiguration(classFile);
+            if (!string.IsNullOrWhiteSpace(standalonePath))
+                tryLoadConfig.UseStandalonePath(standalonePath);
             tryLoadConfig.Initialise(serviceProvider, pathFiles);
 
             LogProfileLoaded(logger, classFile, tryLoadConfig.PathFilename);
@@ -659,6 +668,7 @@ public sealed partial class BotController : IBotController, IDisposable
         bool success = InitialiseFromFile(classFilename, []);
         if (success)
         {
+            SelectedStandalonePath = string.Empty;
             SelectedClassFilename = classFilename;
             SelectedPathFilename = ClassConfig!.Paths
                 .Select((path, index) => (path, index))
@@ -726,6 +736,7 @@ public sealed partial class BotController : IBotController, IDisposable
         config.FileName = classFilename;
         ClassConfig = config;
         SelectedClassFilename = classFilename;
+        SelectedStandalonePath = routeFilename ?? string.Empty;
         SelectedPathFilename = string.IsNullOrWhiteSpace(routeFilename)
             ? []
             : new Dictionary<int, string> { [0] = routeFilename };
@@ -737,10 +748,44 @@ public sealed partial class BotController : IBotController, IDisposable
     {
         if (InitialiseFromFile(SelectedClassFilename, pathFilenames))
         {
+            SelectedStandalonePath = string.Empty;
             SelectedPathFilename = pathFilenames;
         }
 
         ProfileLoaded?.Invoke();
+    }
+
+    public bool LoadStandalonePathProfile(string pathFilename)
+    {
+        if (string.IsNullOrWhiteSpace(SelectedClassFilename)) return false;
+        if (string.IsNullOrWhiteSpace(pathFilename))
+            return LoadClassProfile(SelectedClassFilename);
+
+        try
+        {
+            string root = Path.GetFullPath(dataConfig.Path);
+            string fullPath = Path.GetFullPath(Path.Combine(root, pathFilename));
+            string relative = Path.GetRelativePath(root, fullPath);
+            if (Path.IsPathRooted(relative) || relative == ".." ||
+                relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
+                !File.Exists(fullPath))
+                throw new InvalidOperationException("Path must be an existing file inside the path directory.");
+            var points = Newtonsoft.Json.Linq.JArray.Parse(File.ReadAllText(fullPath));
+            if (points.Count == 0 || points.Any(p => p.Type != Newtonsoft.Json.Linq.JTokenType.Object ||
+                p["X"]?.Type is not (Newtonsoft.Json.Linq.JTokenType.Float or Newtonsoft.Json.Linq.JTokenType.Integer) ||
+                p["Y"]?.Type is not (Newtonsoft.Json.Linq.JTokenType.Float or Newtonsoft.Json.Linq.JTokenType.Integer)))
+                throw new InvalidOperationException("The selected JSON is not a waypoint path.");
+            if (!InitialiseFromFile(SelectedClassFilename, [], relative)) return false;
+            SelectedStandalonePath = relative;
+            SelectedPathFilename = [];
+            ProfileLoaded?.Invoke();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Unable to load selected path {Path}", pathFilename);
+            return false;
+        }
     }
 
     public void OverrideClassConfig(ClassConfiguration classConfig)

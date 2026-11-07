@@ -34,6 +34,7 @@ public sealed class PPatherService : IDisposable
     private float pathJitterYards;
     private int? pathJitterSeed;
     private float? pathEdgeMarginYards;
+    private int loggedForeverCacheBuildOverride;
 
     public event Action SearchBegin;
     public event Action<Path> OnPathCreated;
@@ -1000,8 +1001,9 @@ public sealed class PPatherService : IDisposable
         string hash;
         if (era == "forever")
         {
+            int cacheBuild = ResolveForeverCacheBuild();
             ForeverNavmeshBakeProfile profile = ForeverNavmeshBakeProfile.Create(continent,
-                dataConfig.ClientProduct, dataConfig.ClientBuild ?? 0, bakeOptions);
+                dataConfig.ClientProduct, cacheBuild, bakeOptions);
             hash = profile.SettingsHash;
         }
         else
@@ -1014,6 +1016,27 @@ public sealed class PPatherService : IDisposable
         }
 
         return System.IO.Path.Join(dataConfig.Navmesh, continent, hash);
+    }
+
+    private int ResolveForeverCacheBuild()
+    {
+        int clientBuild = dataConfig.ClientBuild ?? 0;
+        int cacheBuild = queryOptions.ForeverCacheBuildOverride ?? clientBuild;
+        if (cacheBuild <= 0 || clientBuild <= 0 || cacheBuild > clientBuild)
+        {
+            throw new InvalidOperationException(
+                $"Forever navmesh cache build must be positive and no newer than the active client build ({clientBuild}); configured {cacheBuild}.");
+        }
+
+        if (cacheBuild != clientBuild &&
+            System.Threading.Interlocked.Exchange(ref loggedForeverCacheBuildOverride, 1) == 0)
+        {
+            logger.LogWarning(
+                "Using Forever navmesh Build {CacheBuild} for active client Build {ClientBuild}; geometry compatibility is operator-pinned.",
+                cacheBuild, clientBuild);
+        }
+
+        return cacheBuild;
     }
 
     private ForeverNavmeshRuntimeCoverage? ValidateForeverNavmeshCache(string cacheDir,
@@ -1030,8 +1053,9 @@ public sealed class PPatherService : IDisposable
             throw new InvalidOperationException($"Forever navmesh cache requires an integer MapID, received {expectedMapId}.");
         }
 
+        int cacheBuild = ResolveForeverCacheBuild();
         ForeverNavmeshBakeProfile profile = ForeverNavmeshBakeProfile.Create(continent,
-            dataConfig.ClientProduct, dataConfig.ClientBuild!.Value, bakeOptions);
+            dataConfig.ClientProduct, cacheBuild, bakeOptions);
         if (queryOptions.ForeverRegion is { } region)
             return ForeverNavmeshCacheManifest.ReadCoverageForRegion(cacheDir, profile.ClientProduct,
                 profile.ClientBuild, profile.SettingsHash, (int)expectedMapId, profile.Continent, region);

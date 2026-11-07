@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using System.Runtime.InteropServices;
 using HidShared;
 
@@ -11,8 +12,8 @@ internal sealed class MainForm : Form
     private readonly Button connect = new() { Text = "连接", AutoSize = true };
     private readonly Button start = new() { Text = "开始", AutoSize = true, Enabled = false };
     private readonly Button stop = new() { Text = "停止", AutoSize = true, Enabled = false };
-    private readonly NumericUpDown minSeconds = new() { Minimum = 5, Maximum = 3600, Value = 60, Width = 80 };
-    private readonly NumericUpDown maxSeconds = new() { Minimum = 5, Maximum = 3600, Value = 180, Width = 80 };
+    private readonly NumericUpDown minSeconds = new() { Minimum = 5, Maximum = 3600, Value = 30, Width = 80 };
+    private readonly NumericUpDown maxSeconds = new() { Minimum = 5, Maximum = 3600, Value = 60, Width = 80 };
     private readonly CheckBox movement = new() { Text = "随机前后移动（W / S）", AutoSize = true, Checked = true };
     private readonly NumericUpDown duration = new() { Minimum = 50, Maximum = 1500, Increment = 50, Value = 400, Width = 80 };
     private readonly CheckBox mouse = new() { Text = "随机移动鼠标并点击左键", AutoSize = true, Checked = true };
@@ -28,6 +29,7 @@ internal sealed class MainForm : Form
     private Task? macroTask;
     private bool hotkeyRegistered;
     private bool busy, closing;
+    private static readonly JsonSerializerOptions SettingsJsonOptions = new() { WriteIndented = true };
     private const int HotkeyId = 1;
     private const int WmHotkey = 0x0312;
 
@@ -66,6 +68,7 @@ internal sealed class MainForm : Form
             Log(hotkeyRegistered ? "全局热键 F4 已注册。" : "无法注册 F4，可能被其他程序占用；宏不可用。");
         };
         RefreshPorts();
+        LoadSettings();
         Log("仅在魔兽世界窗口处于前台时执行；鼠标只点击左键。请先选择安全位置。");
     }
 
@@ -78,6 +81,72 @@ internal sealed class MainForm : Form
         ports.Items.AddRange(HidPortDiscovery.GetPortNames());
         if (selected is not null && ports.Items.Contains(selected)) ports.SelectedItem = selected;
         else if (ports.Items.Count > 0) ports.SelectedIndex = 0;
+    }
+
+    private static string SettingsPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Esp32AntiIdle", "settings.json");
+
+    private sealed class Settings
+    {
+        public string? Port { get; set; }
+        public int MinSeconds { get; set; } = 30;
+        public int MaxSeconds { get; set; } = 60;
+        public bool Movement { get; set; } = true;
+        public int Duration { get; set; } = 400;
+        public bool Mouse { get; set; } = true;
+        public int QCountIndex { get; set; } = 2;
+        public decimal MacroInterval { get; set; } = 2;
+    }
+
+    private void LoadSettings()
+    {
+        try
+        {
+            if (!File.Exists(SettingsPath)) return;
+            Settings? settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(SettingsPath));
+            if (settings is null) throw new JsonException("配置为空");
+            if (settings.MinSeconds < 5 || settings.MaxSeconds > 3600 || settings.MinSeconds > settings.MaxSeconds ||
+                settings.Duration < 50 || settings.Duration > 1500 || settings.QCountIndex < 0 || settings.QCountIndex > 2 ||
+                settings.MacroInterval < 0.2m || settings.MacroInterval > 60)
+                throw new JsonException("配置值超出允许范围");
+            minSeconds.Value = settings.MinSeconds;
+            maxSeconds.Value = settings.MaxSeconds;
+            movement.Checked = settings.Movement;
+            duration.Value = settings.Duration;
+            mouse.Checked = settings.Mouse;
+            qCount.SelectedIndex = settings.QCountIndex;
+            macroInterval.Value = settings.MacroInterval;
+            if (settings.Port is not null && ports.Items.Contains(settings.Port)) ports.SelectedItem = settings.Port;
+            Log("已恢复上次保存的设置。");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            Log($"读取设置失败，使用默认值：{ex.Message}");
+        }
+    }
+
+    private void SaveSettings()
+    {
+        try
+        {
+            Settings settings = new()
+            {
+                Port = ports.SelectedItem as string,
+                MinSeconds = (int)minSeconds.Value, MaxSeconds = (int)maxSeconds.Value,
+                Movement = movement.Checked, Duration = (int)duration.Value, Mouse = mouse.Checked,
+                QCountIndex = qCount.SelectedIndex, MacroInterval = macroInterval.Value
+            };
+            string path = SettingsPath;
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            string temporary = path + ".tmp";
+            File.WriteAllText(temporary, JsonSerializer.Serialize(settings, SettingsJsonOptions));
+            File.Move(temporary, path, true);
+            Log("设置已保存。");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log($"设置保存失败：{ex.Message}");
+        }
     }
 
     private void UpdateControls()
@@ -133,6 +202,7 @@ internal sealed class MainForm : Form
         if (client is null || runTask is not null) return;
         int min = (int)minSeconds.Value, max = (int)maxSeconds.Value;
         if (min > max) { Log("最小间隔不能大于最大间隔。"); return; }
+        SaveSettings();
         bool allowMovement = movement.Checked;
         bool allowMouse = mouse.Checked;
         int moveDuration = (int)duration.Value;
@@ -260,6 +330,7 @@ internal sealed class MainForm : Form
     private void StartMacro()
     {
         if (client is null || macroTask is not null) return;
+        SaveSettings();
         int count = qCount.SelectedIndex == 2 ? 0 : qCount.SelectedIndex + 2;
         int intervalMs = (int)(macroInterval.Value * 1000);
         macroCancellation = new CancellationTokenSource();
@@ -368,6 +439,7 @@ internal sealed class MainForm : Form
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 }
+
 
 
 

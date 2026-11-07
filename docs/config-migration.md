@@ -63,6 +63,20 @@ Applied per request; no rebake.
 | `PPATHER_CORRIDOR_WIDEN` (`0` disabled) | `Navmesh:Query:CorridorWiden` (`true`/`false`) | true |
 | `PPATHER_CORRIDOR_WIDEN_SHORT` (`1` = widen anyway) | `Navmesh:Query:SkipWidenShortRoutes` (`true`/`false`) | true |
 | `PPATHER_ROAD_CORE` | `Navmesh:Query:RoadCore` | 8 |
+| (new, Forever only) | `Navmesh:Query:ForeverCacheBuildOverride` | (unset = active client build) |
+
+`ForeverCacheBuildOverride` is an explicit compatibility pin for a previously
+baked Forever client build. The selected pack still has to pass its complete
+manifest, tile hash, and WDT coverage checks. Use it only when the operator has
+confirmed that the older build's world geometry is suitable for the active
+client. For example, pin `70790` to reuse a verified `wowf-70790` cache while
+running a newer `wowf` client:
+
+```json
+"Navmesh": { "Query": { "ForeverCacheBuildOverride": 70790 } }
+```
+
+Remove the override after baking a cache for the active build.
 
 **Note the inversion:** the old `PPATHER_CORRIDOR_WIDEN_SHORT=1` meant "widen even on
 short routes". The new key states the default behaviour directly:

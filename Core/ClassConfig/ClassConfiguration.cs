@@ -161,6 +161,18 @@ public sealed partial class ClassConfiguration
     [JsonIgnore]
     private bool pathGroupsResolved;
 
+    /// <summary>Use one explicit waypoint file for this session instead of all configured route groups.</summary>
+    public void UseStandalonePath(string pathFilename)
+    {
+        if (string.IsNullOrWhiteSpace(pathFilename))
+            throw new ArgumentException("A path filename is required.", nameof(pathFilename));
+        PathFilename = pathFilename;
+        OverridePathFilename = string.Empty;
+        Paths = [];
+        PathsFilenames = [];
+        pathGroupsResolved = false;
+    }
+
     /// <summary>
     /// Appends every <see cref="PathsFilenames"/> group onto <see cref="Paths"/>, in listed
     /// order, inline entries first.
@@ -216,7 +228,7 @@ public sealed partial class ClassConfiguration
         ResolvedSeed = Seed ?? Random.Shared.Next();
         LogSeed(logger, ResolvedSeed, Seed.HasValue);
 
-        if (Paths == Array.Empty<PathSettings>() &&
+        if (Paths.Length == 0 &&
             !string.IsNullOrEmpty(PathFilename))
         {
             overridePathFile.TryGetValue(0, out string? firstoverridePath);

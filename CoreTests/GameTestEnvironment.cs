@@ -94,7 +94,7 @@ internal sealed class GameTestEnvironment : IDisposable
         ILoggerFactory loggerFactory,
         bool useDxgi,
         out GameTestEnvironment? environment,
-        out string reason)
+        out string reason, NavmeshQueryOptions? queryOptions = null, string? inputSettingsPath = null)
     {
         environment = null;
         CancellationTokenSource? cancellation = null;
@@ -116,6 +116,12 @@ internal sealed class GameTestEnvironment : IDisposable
                 Options.Create(new StartupConfigPid { Id = discovered.Id }));
 
             ServiceCollection registrations = new();
+            if (inputSettingsPath is not null)
+            {
+                if (!System.IO.File.Exists(inputSettingsPath))
+                    throw new System.IO.FileNotFoundException("Input settings file does not exist.", inputSettingsPath);
+                registrations.AddSingleton(new InputBackendSettings(inputSettingsPath));
+            }
             registrations.AddLogging();
             registrations.AddSingleton(loggerFactory);
             registrations.AddSingleton<Microsoft.Extensions.Logging.ILogger>(logger);
@@ -142,7 +148,7 @@ internal sealed class GameTestEnvironment : IDisposable
             registrations.AddSingleton<IOptions<NavmeshBakeOptions>>(
                 Options.Create(new NavmeshBakeOptions()));
             registrations.AddSingleton<IOptions<NavmeshQueryOptions>>(
-                Options.Create(new NavmeshQueryOptions()));
+                Options.Create(queryOptions ?? new NavmeshQueryOptions()));
             registrations.AddSingleton<IOptions<SplineFollowerOptions>>(
                 Options.Create(new SplineFollowerOptions()));
             registrations.AddSingleton<IOptions<StartupConfigDiagnostics>>(

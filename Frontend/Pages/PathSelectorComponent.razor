@@ -32,6 +32,10 @@
         </div>
     </CardHeader>
 </Card>
+@if (!string.IsNullOrEmpty(LoadError))
+{
+    <div class="alert alert-danger" role="alert">@LoadError</div>
+}
 
 @if (IsBrowserOpen)
 {
@@ -146,6 +150,9 @@
     public bool Hide { get; set; } = false;
 
     [Parameter]
+    public bool Standalone { get; set; }
+
+    [Parameter]
     public PathSettings? Target { get; set; }
 
     [Parameter]
@@ -156,6 +163,7 @@
     private List<string> BrowseFiles { get; set; } = [];
     private string BrowseDirectory { get; set; } = string.Empty;
     private string BrowseError { get; set; } = string.Empty;
+    private string LoadError { get; set; } = string.Empty;
     private string Selected { get; set; } = string.Empty;
     private bool ButtonDisabled { get; set; } = true;
     private bool IsBrowserOpen { get; set; }
@@ -185,7 +193,6 @@
         watcher.EnableRaisingEvents = true;
 
         botController.ProfileLoaded += OnProfileLoaded;
-        Selected = Target?.FileName ?? string.Empty;
     }
 
     public void Dispose()
@@ -260,7 +267,8 @@
     {
         var selectedPath = Path.Combine(BrowseDirectory, file);
         Selected = selectedPath;
-        botController.SelectedPathFilename[TargetIndex] = selectedPath;
+        if (!Standalone) botController.SelectedPathFilename[TargetIndex] = selectedPath;
+        LoadError = string.Empty;
         ValidateLoadButton();
         ClosePathBrowser();
     }
@@ -268,7 +276,8 @@
     private void UseClassDefault()
     {
         Selected = string.Empty;
-        botController.SelectedPathFilename[TargetIndex] = string.Empty;
+        if (!Standalone) botController.SelectedPathFilename[TargetIndex] = string.Empty;
+        LoadError = string.Empty;
         ValidateLoadButton();
         ClosePathBrowser();
     }
@@ -283,7 +292,14 @@
         _ = InvokeAsync(StateHasChanged);
     }
 
-    private void OnClickButtonLoad() => botController.LoadPathProfile(botController.SelectedPathFilename);
+    private void OnClickButtonLoad()
+    {
+        if (Standalone)
+            LoadError = botController.LoadStandalonePathProfile(Selected) ? string.Empty :
+                "Path could not be loaded. Select a waypoint file and check the server log.";
+        else
+            botController.LoadPathProfile(botController.SelectedPathFilename);
+    }
 
     private void ValidateLoadButton() => ButtonDisabled = string.IsNullOrEmpty(botController.SelectedClassFilename);
 
@@ -298,7 +314,9 @@
     {
         Files = botController.PathFiles();
 
-        if (botController.SelectedPathFilename.TryGetValue(TargetIndex, out string? selected))
+        if (Standalone)
+            Selected = botController.SelectedStandalonePath;
+        else if (botController.SelectedPathFilename.TryGetValue(TargetIndex, out string? selected))
             Selected = selected ?? string.Empty;
         else
             Selected = Target?.FileName ?? string.Empty;

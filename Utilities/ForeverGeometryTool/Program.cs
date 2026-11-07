@@ -43,6 +43,28 @@ internal static class Program
                 return 0;
             }
 
+            if (args.Length > 0 && args[0].Equals("batch-repair-tile", StringComparison.OrdinalIgnoreCase))
+            {
+                Dictionary<string, List<string>> repairValues = ParseBatchArgs(args.Skip(1).ToArray(), allowResume: false);
+                string[] tiles = RequiredMany(repairValues, "--tile");
+                if (tiles.Length != 1)
+                {
+                    throw new ArgumentException("batch-repair-tile requires exactly one --tile X,Z.");
+                }
+                (int tileX, int tileZ) = ParsePair(tiles[0], "--tile");
+                var repaired = ForeverGeometryBatchRunner.RepairContourFailure(
+                    RequiredSingle(repairValues, "--state"), tileX, tileZ);
+                Console.WriteLine(JsonSerializer.Serialize(new
+                {
+                    status = "PASS",
+                    dt_tile_x = repaired.TileX,
+                    dt_tile_z = repaired.TileZ,
+                    max_simplification_error = repaired.SimplificationError,
+                    dnm_sha256 = repaired.DnmSha256,
+                }, JsonOptions));
+                return 0;
+            }
+
             if (args.Length == 1 && args[0] is "--help" or "-h")
             {
                 PrintUsage();
@@ -324,6 +346,7 @@ internal static class Program
         Console.WriteLine("Batch mode: ForeverGeometryTool batch --map <id> (--adt-list <coordinate file or mapextractor tile-list log> | --adt-range <X0,Y0:X1,Y1>) --input-dir <rawgeo root> --output-dir <state/geometry dir> --dnm-output <DNM dir> --continent <name> [--tile X,Z ...] [--resume]");
         Console.WriteLine("Verify a completed selected batch independently: ForeverGeometryTool batch-verify --state <batch-state.json>");
         Console.WriteLine("Seal only after batch-seal runs the verified mapextractor --list-tiles process: ForeverGeometryTool batch-seal --state <batch-state.json> --client-root <Forever client> --tool-directory <verified mapextractor folder> [--locale zhCN]");
+        Console.WriteLine("Repair one rcBuildContours Bad outline tile: ForeverGeometryTool batch-repair-tile --state <batch-state.json> --tile X,Z");
         Console.WriteLine("Usage: ForeverGeometryTool --input <rawgeo.json> --adt <X,Y> [--input <rawgeo.json> --adt <X,Y> ...] --expect-adt <X,Y> [--expect-adt ...] --output <empty directory> --map <MapID>");
         Console.WriteLine("       [--agent-radius <yd> --agent-climb <yd> --walkable-slope <degrees> --padding-yards <yd> --min-world-z <yd>]");
         Console.WriteLine("       [--continent <name> required when --dnm-output is used]");

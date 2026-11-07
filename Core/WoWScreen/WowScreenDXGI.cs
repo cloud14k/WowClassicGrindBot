@@ -31,8 +31,11 @@ using static WinAPI.NativeMethods;
 
 namespace Core;
 
-public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureProvider
+public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureProvider, IProbeCapture
 {
+    private readonly ProbeCapture probeCapture = new();
+    public ProbeObservation? ProbeObservation => probeCapture.Observation;
+    public void ConfigureProbe(ProbeLayout? layout) => probeCapture.Configure(layout);
     private readonly ILogger<WowScreenDXGI> logger;
     private readonly WowProcess process;
     private const int Bgra32Size = ScreenCaptureHelper.Bgra32Size;
@@ -223,6 +226,8 @@ public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureP
 
     public void InitFrames(DataFrame[] frames)
     {
+        try { probeCapture.Configure(FrameConfig.Exists() ? FrameConfig.Load().Probe : null); }
+        catch { probeCapture.Configure(null); }
         this.frames = frames;
         Data = new int[frames.Length];
 
@@ -343,7 +348,7 @@ public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureP
             if (frames.Length > 2)
                 UpdateAddonImage(texture);
 
-            if (Enabled)
+            if (Enabled || probeCapture.Enabled)
                 UpdateScreenImage(texture);
 
             if (MinimapEnabled)
@@ -427,6 +432,7 @@ public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureP
             Span<byte> dest = MemoryMarshal.Cast<Bgra32, byte>(memory.Span);
 
             ScreenCaptureHelper.CopyRegion(src, rowPitch, 0, 0, dest, screenRect.Width, screenRect.Height);
+            probeCapture.Update(ScreenImage, frames);
 
 #if SAVE_SCREEN_IMAGE
             ScreenImage.SaveAsJpeg("screen.jpg");

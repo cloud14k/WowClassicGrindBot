@@ -115,11 +115,19 @@ internal static class Test_Combat
             }
 
             targetGuid = session.PlayerReader.TargetGuid;
+            if (session.ForeverClient && !WaitForVisualTargetHealth(session, targetGuid, token))
+            {
+                CombatFail(
+                    $"Visual target health was not available for GUID {targetGuid}; keep the /fhprobe panel visible and unobstructed",
+                    session, null, 2000);
+                return;
+            }
+
             targetName = session.AddonReader.TargetName;
             targetId = session.PlayerReader.TargetId;
             targetLevel = session.PlayerReader.TargetLevel;
-            targetHealthBefore = session.PlayerReader.TargetHealth();
-            playerHealthBefore = session.PlayerReader.HealthCurrent();
+            targetHealthBefore = session.PlayerReader.TargetHealthPercent();
+            playerHealthBefore = session.PlayerReader.HealthPercent();
             ProductionTestSession.PrintTargetAcquired(
                 session.AddonReader,
                 session.PlayerReader,
@@ -363,6 +371,22 @@ internal static class Test_Combat
         config.AutoAttack.BaseAction ||
         config.AutoAttack.ConsoleKey != ConsoleKey.NoName;
 
+    private static bool WaitForVisualTargetHealth(
+        ProductionTestSession session,
+        long targetGuid,
+        CancellationToken token)
+    {
+        Stopwatch timer = Stopwatch.StartNew();
+        while (!token.IsCancellationRequested && timer.ElapsedMilliseconds < 2000)
+        {
+            ProbeObservation? observation = session.VisualProbe;
+            if (observation?.TargetGuid == targetGuid && observation.Target.HasValue)
+                return true;
+            token.WaitHandle.WaitOne(UpdateIntervalMs);
+        }
+        return false;
+    }
+
     private static string? ResolveAction(ProductionTestSession session, string? previous) =>
         ProductionTestSession.ResolveClickedAction(
             session.Config,
@@ -380,7 +404,7 @@ internal static class Test_Combat
             session.Bits.Target_Combat(),
             session.Bits.Auto_Attack(),
             session.PlayerReader.IsMeleeSwingingDefault(),
-            session.PlayerReader.TargetHealth(),
+            session.PlayerReader.TargetHealthPercent(),
             session.PlayerReader.HealthPercent(),
             session.PlayerReader.MinRange(),
             session.PlayerReader.MaxRange(),
@@ -397,8 +421,8 @@ internal static class Test_Combat
         CombatSnapshot snapshot = Capture(session, goal, action);
         Console.WriteLine($"Target Name: {session.AddonReader.TargetName}");
         Console.WriteLine($"Target GUID: {session.PlayerReader.TargetGuid}");
-        Console.WriteLine($"Target HP: {targetHealthBefore}");
-        Console.WriteLine($"Player HP: {playerHealthBefore} ({snapshot.PlayerHealthPercent}%)");
+        Console.WriteLine($"Target HP: {targetHealthBefore}%");
+        Console.WriteLine($"Player HP: {playerHealthBefore}%");
         Console.WriteLine($"PlayerInCombat: {snapshot.PlayerInCombat}");
         Console.WriteLine($"TargetInCombat: {snapshot.TargetInCombat}");
         Console.WriteLine($"AutoAttacking: {snapshot.AutoAttacking}");
@@ -410,7 +434,7 @@ internal static class Test_Combat
     private static void PrintChanges(CombatSnapshot previous, CombatSnapshot current)
     {
         if (previous.TargetHealth != current.TargetHealth)
-            Console.WriteLine($"Target HP: {previous.TargetHealth} -> {current.TargetHealth}");
+            Console.WriteLine($"Target HP: {previous.TargetHealth}% -> {current.TargetHealth}%");
         if (previous.PlayerHealthPercent != current.PlayerHealthPercent)
             Console.WriteLine($"Player HP: {previous.PlayerHealthPercent}% -> {current.PlayerHealthPercent}%");
         if (previous.MinRange != current.MinRange || previous.MaxRange != current.MaxRange)
@@ -453,10 +477,10 @@ internal static class Test_Combat
         Console.WriteLine($"Target ID: {targetId}");
         Console.WriteLine($"Target GUID: {targetGuid}");
         Console.WriteLine($"Target Level: {targetLevel}");
-        Console.WriteLine($"Target HP Before: {targetHealthBefore}");
-        Console.WriteLine($"Target HP After: {targetHealthAfter}");
-        Console.WriteLine($"Player HP Before: {playerHealthBefore}");
-        Console.WriteLine($"Player HP After: {session.PlayerReader.HealthCurrent()}");
+        Console.WriteLine($"Target HP Before: {targetHealthBefore}%");
+        Console.WriteLine($"Target HP After: {targetHealthAfter}%");
+        Console.WriteLine($"Player HP Before: {playerHealthBefore}%");
+        Console.WriteLine($"Player HP After: {session.PlayerReader.HealthPercent()}%");
         Console.WriteLine("Target Dead: True");
         Console.WriteLine($"Combat Duration: {durationMs} ms");
         Console.WriteLine($"Passed Pull: {pullPassed}");
@@ -478,9 +502,9 @@ internal static class Test_Combat
 
         Console.WriteLine($"Target(): {session.Bits.Target()}");
         Console.WriteLine($"Target GUID: {session.PlayerReader.TargetGuid}");
-        Console.WriteLine($"Target HP: {session.PlayerReader.TargetHealth()}");
+        Console.WriteLine($"Target HP: {session.PlayerReader.TargetHealthPercent()}%");
         Console.WriteLine($"Target Dead: {session.Bits.Target_Dead()}");
-        Console.WriteLine($"Player HP: {session.PlayerReader.HealthCurrent()}");
+        Console.WriteLine($"Player HP: {session.PlayerReader.HealthPercent()}%");
         Console.WriteLine($"Player Dead: {session.Bits.Dead()}");
         Console.WriteLine($"PlayerInCombat: {session.Bits.Combat()}");
         Console.WriteLine($"TargetInCombat: {session.Bits.Target_Combat()}");

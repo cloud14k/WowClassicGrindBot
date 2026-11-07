@@ -1,6 +1,8 @@
 ﻿@using Core.GOAP
 
 @inject IAddonReader addonReader
+@inject IAddonDataProvider addonData
+@inject IWowScreen wowScreen
 @inject PlayerReader playerReader
 @inject CombatLog combatLog
 
@@ -30,15 +32,30 @@
                     <span>@playerReader.Race.ToString() @playerReader.Class.ToString()</span>
                 </div>
                 <div class="align-items-end">
-                    <Badge Color="@CombatBadge()">@GoapKey_Extension.ToStringF(GoapKey.incombat, PlayerInCombat)</Badge>
+                    @if (RestrictedData)
+                    {
+                        <Badge Color="@BadgeColor.Warning">数据受限</Badge>
+                    }
+                    else
+                    {
+                        <Badge Color="@CombatBadge()">@GoapKey_Extension.ToStringF(GoapKey.incombat, PlayerInCombat)</Badge>
+                    }
                 </div>
             </div>
             <div class="p-2 bd-highlight">
-                <InitButton /> <ToggleButton Disable="@(botController.ClassConfig == null || botController.ClassConfig.GatheringMode)" />
+                <InitButton /> <ToggleButton Disable="@(botController.ClassConfig == null || botController.ClassConfig.GatheringMode || !addonReader.CanRunBot)" />
             </div>
         </div>
     </CardHeader>
     <CardBody class="p-0">
+        @if (!addonReader.CanRunBot && addonReader is AddonReader status)
+        {
+            <div class="alert alert-warning m-2" role="status">无法启动：@status.BotReadinessReason。无限服画面数据仅用于生命和资源百分比估算。</div>
+        }
+        else if (RestrictedData && addonReader.CanRunBot)
+        {
+            <div class="alert alert-info m-2" role="status">无限服受限模式已就绪。生命和资源使用画面估算；光环、施法进度与技能可用状态不可读，数据中断时 Bot 会暂停。</div>
+        }
         <table class="table">
             <tbody>
                 <tr>
@@ -53,7 +70,19 @@
                         Time to level: @DisplayTimeToLevel()<br />
                         at @levelTracker.PredictedLevelUpTime.ToString("HH:mm:ss")
                     </td>
-                    <td>@playerReader.HealthCurrent() (@playerReader.HealthPercent() %)<br />@playerReader.PTCurrent() (@playerReader.PTPercentage() %)</td>
+                    <td>
+                        @if (RestrictedData)
+                        {
+                            <span>生命: @VisualPercent(VisualProbe?.Health)</span><br />
+                            <span>资源: @VisualPercent(VisualProbe?.Power)</span><br />
+                            <small>画面估算；精确值受限</small>
+                        }
+                        else
+                        {
+                            @playerReader.HealthCurrent() <span>(@playerReader.HealthPercent() %)</span><br />
+                            @playerReader.PTCurrent() <span>(@playerReader.PTPercentage() %)</span>
+                        }
+                    </td>
 
                     <td>@BagReader.BagItems.Count / @BagReader.SlotCount</td>
                     <td>
@@ -64,7 +93,12 @@
                         Textures: @QueueStatus(ActionBarTextureReader.ReceivedCount, ActionBarTextureReader.ExpectedCount, ActionBarTextureReader.Count)
                     </td>
                     <td>
-                        @if (Bits.Target())
+                        @if (RestrictedData)
+                        {
+                            <span>目标生命: @VisualPercent(VisualProbe?.Target)</span><br />
+                            <small>画面估算；仅在目标身份匹配时显示</small>
+                        }
+                        else if (Bits.Target())
                         {
                             <a href="@($"{api.NpcId}{playerReader.TargetId}")" target="_blank">
                                 <div>
@@ -114,6 +148,10 @@
     public bool ShowActiveGoal { get; set; } = true;
 
     private bool PlayerInCombat => Bits.Combat();
+    private bool RestrictedData => AddonReader.HasRestrictedVitals(addonData.Data) || AddonReader.HasRestrictedActions(addonData.Data) || AddonReader.HasRestrictedAuras(addonData.Data) || AddonReader.HasRestrictedCasts(addonData.Data);
+    private ProbeObservation? VisualProbe => (wowScreen as IProbeCapture)?.ProbeObservation;
+    private static string VisualPercent(float? value) => value.HasValue ? $"约 {value.Value * 100:F1}%" : "未知";
+    private System.Threading.Timer? probeRefresh;
 
     private BadgeColor CombatBadge()
     {
@@ -123,11 +161,13 @@
     protected override void OnInitialized()
     {
         addonReader.AddonDataChanged += OnAddonDataChanged;
+        probeRefresh = new System.Threading.Timer(_ => _ = InvokeAsync(StateHasChanged), null, 500, 500);
     }
 
     public void Dispose()
     {
         addonReader.AddonDataChanged -= OnAddonDataChanged;
+        probeRefresh?.Dispose();
     }
 
     private void OnAddonDataChanged()

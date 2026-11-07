@@ -3,6 +3,7 @@ local DataToColor = unpack(Load)
 
 local band = bit.band
 local floor = math.floor
+local CreateFrame = CreateFrame
 
 local UIErrorsFrame = UIErrorsFrame
 local CombatLogGetCurrentEventInfo = CombatLogGetCurrentEventInfo
@@ -115,7 +116,7 @@ function DataToColor:RegisterEvents()
     DataToColor:RegisterEvent("PLAYER_ENTERING_WORLD", "OnEnteringWorld")
 
     DataToColor:RegisterEvent("UI_ERROR_MESSAGE", 'OnUIErrorMessage')
-    DataToColor:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED", 'UnfilteredCombatEvent')
+    DataToColor:RegisterCombatLogEvent()
     DataToColor:RegisterEvent("UNIT_SPELLCAST_SENT", 'OnUnitSpellCastSent')
     DataToColor:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED", 'OnUnitSpellCastSucceeded')
     DataToColor:RegisterEvent("UNIT_SPELLCAST_FAILED", 'OnUnitSpellCastFailed')
@@ -129,6 +130,8 @@ function DataToColor:RegisterEvents()
     DataToColor:RegisterEvent('MERCHANT_SHOW', 'OnMerchantShow')
     DataToColor:RegisterEvent('MERCHANT_CLOSED', 'OnMerchantClosed')
     DataToColor:RegisterEvent('PLAYER_TARGET_CHANGED', 'OnPlayerTargetChanged')
+    DataToColor.KillEventDiag.targetDiedRegistered = DataToColor:SafeRegisterEvent(
+        'PLAYER_TARGET_DIED', 'OnPlayerTargetDied')
     DataToColor:RegisterEvent('PLAYER_EQUIPMENT_CHANGED', 'OnPlayerEquipmentChanged')
     DataToColor:RegisterEvent('GOSSIP_SHOW', 'OnGossipShow') -- defined in Versions.lua
     DataToColor:RegisterEvent('SPELLS_CHANGED', 'OnSpellsChanged')
@@ -227,6 +230,102 @@ function DataToColor:RegisterEvents()
     -- Classic-only events
     if DataToColor:IsClassicPreCata() then
         DataToColor:RegisterEvent('UNIT_HAPPINESS', 'OnPetHappiness_BitCache')
+    end
+end
+
+-- Forever exposes combat data through a callback event and the internal getter.
+-- Keep the legacy frame path only for clients that do not provide that API.
+function DataToColor:RegisterCombatLogEvent()
+    if DataToColor.CombatLogEventFrame then return end
+
+    local diag = DataToColor.KillEventDiag
+    local frame = CreateFrame("Frame")
+    local worldOk, worldError = pcall(function()
+        frame:RegisterEvent("PLAYER_ENTERING_WORLD")
+    end)
+    local scriptOk, scriptError = pcall(function()
+        frame:SetScript("OnEvent", function(_, event, ...)
+            if event == "PLAYER_ENTERING_WORLD" then
+                diag.worldEvents = diag.worldEvents + 1
+            elseif event == "COMBAT_LOG_EVENT_UNFILTERED" and diag.listenerPath == "legacy-frame" then
+                diag.nativeEvents = diag.nativeEvents + 1
+                if CombatLogGetCurrentEventInfo then
+                    DataToColor:OnCombatEvent(CombatLogGetCurrentEventInfo())
+                else
+                    DataToColor:OnCombatEvent(...)
+                end
+            end
+        end)
+    end)
+    DataToColor.CombatLogEventFrame = frame
+    if not worldOk then
+        diag.listenerError = string.sub(tostring(worldError), 1, 80)
+    elseif not scriptOk then
+        diag.listenerError = string.sub(tostring(scriptError), 1, 80)
+        return
+    end
+
+    local internalApi = C_CombatLogInternal
+    local internalGetter = type(internalApi) == "table" and internalApi.GetCurrentEventInfo or nil
+    diag.apiStatus = "internal=" .. type(internalApi) .. "/" .. type(internalGetter) ..
+        ",frameCb=" .. type(frame.RegisterEventCallback) ..
+        ",globalCb=" .. type(RegisterEventCallback) ..
+        ",legacyGet=" .. type(CombatLogGetCurrentEventInfo)
+
+    local function onInternalCombatLog(...)
+        diag.nativeEvents = diag.nativeEvents + 1
+        diag.callbackArgs = select("#", ...)
+        if type(internalGetter) == "function" then
+            DataToColor:OnCombatEvent(internalGetter())
+            return
+        end
+        if type(CombatLogGetCurrentEventInfo) == "function" then
+            DataToColor:OnCombatEvent(CombatLogGetCurrentEventInfo())
+            return
+        end
+
+        -- Some builds may pass the combat-log tuple directly to the callback.
+        local callbackData = {...}
+        if type(callbackData[1]) == "number" and type(callbackData[2]) == "string" then
+            DataToColor:OnCombatEvent(unpack(callbackData))
+        elseif type(callbackData[2]) == "number" and type(callbackData[3]) == "string" then
+            DataToColor:OnCombatEvent(unpack(callbackData, 2))
+        end
+    end
+
+    if type(frame.RegisterEventCallback) == "function" then
+        local callbackCallOk, callbackRegistered = pcall(function()
+            return frame:RegisterEventCallback("COMBAT_LOG_EVENT_INTERNAL_UNFILTERED", onInternalCombatLog)
+        end)
+        if callbackCallOk and callbackRegistered then
+            diag.listenerRegistered = true
+            diag.listenerPath = "frame-callback"
+            diag.listenerError = type(internalGetter) == "function" and "none" or "getter unavailable"
+            return
+        end
+        diag.listenerError = callbackCallOk and "frame callback returned false" or string.sub(tostring(callbackRegistered), 1, 80)
+    end
+
+    if type(RegisterEventCallback) == "function" then
+        local callbackOk, callbackError = pcall(RegisterEventCallback,
+            "COMBAT_LOG_EVENT_INTERNAL_UNFILTERED", onInternalCombatLog)
+        if callbackOk then
+            diag.listenerRegistered = true
+            diag.listenerPath = "global-callback"
+            diag.listenerError = type(internalGetter) == "function" and "none" or "getter unavailable"
+            return
+        end
+        diag.listenerError = string.sub(tostring(callbackError), 1, 80)
+    end
+    local legacyOk, legacyError = pcall(function()
+        frame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+    end)
+    diag.listenerRegistered = legacyOk
+    diag.listenerPath = legacyOk and "legacy-frame" or "none"
+    if legacyOk then
+        if diag.listenerError == "not attempted" then diag.listenerError = "internal callback API unavailable" end
+    else
+        diag.listenerError = string.sub(tostring(legacyError), 1, 80)
     end
 end
 
@@ -346,6 +445,39 @@ local COMBATLOG_OBJECT_TYPE_GUARDIAN = COMBATLOG_OBJECT_TYPE_GUARDIAN
 local COMBATLOG_OBJECT_TYPE_PLAYER_OR_PET = COMBATLOG_OBJECT_TYPE_PLAYER + COMBATLOG_OBJECT_TYPE_PET
 local COMBATLOG_OBJECT_REACTION_HOSTILE = COMBATLOG_OBJECT_REACTION_HOSTILE
 
+-- Runtime counters for diagnosing missing corpse/loot events. These counters
+-- deliberately live in the event handler so they distinguish a missing game
+-- event from a GUID/eligibility filter rejecting an event.
+DataToColor.KillEventDiag = {
+    nativeEvents = 0,
+    callbackArgs = 0,
+    apiStatus = "not checked",
+    worldEvents = 0,
+    listenerRegistered = false,
+    listenerError = "not attempted",
+    listenerPath = "none",
+    combatLogEvents = 0,
+    npcEvents = 0,
+    playerNpcHits = 0,
+    petNpcHits = 0,
+    npcDeaths = 0,
+    creditedDeaths = 0,
+    uncreditedDeaths = 0,
+    lastSubEvent = "none",
+    lastDestGUID = "none",
+    lastDestFlags = 0,
+    lastNpcSubEvent = "none",
+    lastNpcGUID = "none",
+    lastDeathSubEvent = "none",
+    lastDeathGUID = "none",
+    lastDeathEligible = false,
+    targetDiedRegistered = false,
+    targetDeaths = 0,
+    targetDeathsCredited = 0,
+    targetDeathsIgnored = 0,
+    lastTargetDeathGUID = "none",
+}
+
 
 local playerDamageTakenEvents = {
     SWING_DAMAGE = true,
@@ -395,11 +527,25 @@ local auraApplied = {
 }
 
 local unitDied = {
-    UNIT_DIED = true
+    UNIT_DIED = true,
+    -- Some Classic/server builds report the killer's event as PARTY_KILL;
+    -- process it through the same deduplicated corpse-credit path.
+    PARTY_KILL = true
 }
 
 function DataToColor:OnCombatEvent(...)
     local _, subEvent, _, sourceGUID, sourceName, sourceFlags, _, destGUID, destName, destFlags, _, spellId, spellName, _ = ...
+    local diag = DataToColor.KillEventDiag
+    diag.combatLogEvents = diag.combatLogEvents + 1
+    diag.lastSubEvent = subEvent or "nil"
+    diag.lastDestGUID = destGUID or "nil"
+    diag.lastDestFlags = destFlags or 0
+    local destIsNpc = destFlags and band(destFlags, COMBATLOG_OBJECT_TYPE_NPC) > 0
+    if destIsNpc then
+        diag.npcEvents = diag.npcEvents + 1
+        diag.lastNpcSubEvent = subEvent or "nil"
+        diag.lastNpcGUID = destGUID or "nil"
+    end
     --print(...)
 
     if (playerDamageTakenEvents[subEvent] or playerDamageMiss[subEvent]) and
@@ -513,10 +659,18 @@ function DataToColor:OnCombatEvent(...)
         if playerDamageDone[subEvent] or playerDamageMiss[subEvent] then
             --DataToColor:Print(subEvent, " ", destGUID)
 
-            local targetGuid = UnitGUID(DataToColor.C.unitTarget)
-            if targetGuid == destGUID and not DataToColor:UnitIsTapDenied(DataToColor.C.unitTarget) and DataToColor.eligibleKillCredit[destGUID] == nil then
+            -- Remember actual NPC damage even if the target unit was cleared or
+            -- changed before UNIT_DIED. The old target-GUID/tap check could miss
+            -- the kill-credit flag while the combat log still reported the hit.
+            if playerDamageDone[subEvent] and
+                band(destFlags, COMBATLOG_OBJECT_TYPE_NPC) > 0 and
+                DataToColor.eligibleKillCredit[destGUID] == nil then
                 DataToColor.eligibleKillCredit[destGUID] = true
                 --DataToColor:Print("Kill Credit added(done): ", destGUID)
+            end
+
+            if playerDamageDone[subEvent] and destIsNpc then
+                diag.playerNpcHits = diag.playerNpcHits + 1
             end
 
             DataToColor.CombatDamageDoneQueue:push(DataToColor:getGuidFromUUID(destGUID))
@@ -586,23 +740,34 @@ function DataToColor:OnCombatEvent(...)
             -- Same kill credit rule as the player's own damage above. Without it a
             -- mob the pet killed on its own is never queued by unitDied, so the
             -- corpse is never reported as lootable.
-            local targetGuid = UnitGUID(DataToColor.C.unitTarget)
-            if targetGuid == destGUID and not DataToColor:UnitIsTapDenied(DataToColor.C.unitTarget) and DataToColor.eligibleKillCredit[destGUID] == nil then
+            if band(destFlags, COMBATLOG_OBJECT_TYPE_NPC) > 0 and
+                DataToColor.eligibleKillCredit[destGUID] == nil then
                 DataToColor.eligibleKillCredit[destGUID] = true
                 --DataToColor:Print("Kill Credit added(pet): ", destGUID)
             end
+
+            if destIsNpc then diag.petNpcHits = diag.petNpcHits + 1 end
 
             DataToColor.CombatDamageDoneQueue:push(DataToColor:getGuidFromUUID(destGUID))
         end
     end
 
     if unitDied[subEvent] then
+        if destIsNpc then
+            diag.npcDeaths = diag.npcDeaths + 1
+            diag.lastDeathSubEvent = subEvent
+            diag.lastDeathGUID = destGUID or "nil"
+            diag.lastDeathEligible = not not DataToColor.eligibleKillCredit[destGUID]
+        end
         if band(destFlags, COMBATLOG_OBJECT_TYPE_NPC) > 0 and DataToColor.eligibleKillCredit[destGUID] then
             DataToColor.CombatCreatureDiedQueue:push(DataToColor:getGuidFromUUID(destGUID))
+            diag.creditedDeaths = diag.creditedDeaths + 1
             DataToColor.lastLoot = DataToColor.C.Loot.Corpse
             DataToColor.sessionKillCount = DataToColor.sessionKillCount + 1
             --DataToColor:Print(subEvent, " ", destGUID, " ", DataToColor:getGuidFromUUID(destGUID))
             DataToColor.eligibleKillCredit[destGUID] = nil
+        elseif destIsNpc then
+            diag.uncreditedDeaths = diag.uncreditedDeaths + 1
         elseif destGUID == DataToColor.playerGUID then
             DataToColor.CombatCreatureDiedQueue:push(16777215)
             --DataToColor:Print(subEvent, " player Death ", destGUID, " 16777215")
@@ -767,6 +932,49 @@ function DataToColor:OnPlayerTargetChanged(event)
     if DataToColor.AuraCache and DataToColor.AuraCache.refresh then
         DataToColor.AuraCache.refresh("target")
     end
+end
+
+-- The Forever client restricts addon combat-log delivery. PLAYER_TARGET_DIED
+-- is an independent signal for the player's current target and is available on
+-- its 1.60.1 client. It has no payload, so use the target GUID while the dead
+-- unit is still selected.
+function DataToColor:OnPlayerTargetDied(event)
+    local diag = DataToColor.KillEventDiag
+    diag.targetDeaths = diag.targetDeaths + 1
+
+    local target = DataToColor.C.unitTarget
+    local targetGUID = UnitGUID(target)
+    diag.lastTargetDeathGUID = targetGUID or "none"
+    if not targetGUID or targetGUID == DataToColor.lastHandledTargetDeathGUID then
+        diag.targetDeathsIgnored = diag.targetDeathsIgnored + 1
+        return
+    end
+
+    -- Only NPC GUIDs can represent lootable corpses. Do not enqueue players,
+    -- pets, or other unit types from the generic target-died event.
+    if (DataToColor:getNpcIdFromUUID(targetGUID) or 0) <= 0 then
+        diag.targetDeathsIgnored = diag.targetDeathsIgnored + 1
+        return
+    end
+
+    -- A denied tap means another player owns the kill.
+    if DataToColor:UnitIsTapDenied(target) then
+        diag.targetDeathsIgnored = diag.targetDeathsIgnored + 1
+        return
+    end
+
+    local guid = DataToColor:getGuidFromUUID(targetGUID)
+    if guid <= 0 then
+        diag.targetDeathsIgnored = diag.targetDeathsIgnored + 1
+        return
+    end
+
+    DataToColor.lastHandledTargetDeathGUID = targetGUID
+    DataToColor.CombatCreatureDiedQueue:push(guid)
+    DataToColor.lastLoot = DataToColor.C.Loot.Corpse
+    DataToColor.sessionKillCount = DataToColor.sessionKillCount + 1
+    DataToColor.eligibleKillCredit[targetGUID] = nil
+    diag.targetDeathsCredited = diag.targetDeathsCredited + 1
 end
 
 function DataToColor:OnPlayerEquipmentChanged(event, equipmentSlot, hasCurrent)

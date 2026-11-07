@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Text.Json;
 
 using PPather.Navmesh;
+using SharedLib;
 
 namespace ForeverGeometryTool;
 
@@ -174,7 +175,7 @@ public static class RawGeometryTileExporter
             throw new InvalidDataException($"Input format, units, or coordinate transform does not match {ExpectedInputFormat}; re-extract old v1 inputs with the corrected native hook.");
         }
 
-        if (raw.ClientProduct != "wow_cn_beta" || raw.ClientBuild <= 0)
+        if (!StartupClientVersion.IsForeverProduct(raw.ClientProduct) || raw.ClientBuild <= 0)
         {
             throw new InvalidDataException($"Expected an identified Forever CASC client; received '{raw.ClientProduct}' build {raw.ClientBuild}.");
         }
@@ -217,6 +218,12 @@ public static class RawGeometryTileExporter
     {
         const float toleranceYards = 0.05f;
         float adtSize = NavmeshSettings.TileWorldSize * 4f;
+        // TrinityCore's TerrainBuilder::loadMap includes the edge strips from
+        // each adjacent ADT when producing a map tile. Those vertices can lie
+        // exactly one ADT beyond the requested source; the full-map bake later
+        // deduplicates the overlapping triangles and requires the complete WDT
+        // source set before publication.
+        float adjacentAdtPadding = adtSize + toleranceYards;
         // ADT X indexes WoW Y; ADT Y indexes WoW X (MCNKHelper.GetADTCoord).
         float minX = (31 - request.AdtY) * adtSize;
         float maxX = (32 - request.AdtY) * adtSize;
@@ -224,11 +231,11 @@ public static class RawGeometryTileExporter
         float maxY = (32 - request.AdtX) * adtSize;
         foreach (float[] vertex in raw.TerrainVertices)
         {
-            if (vertex[0] < minX - toleranceYards || vertex[0] > maxX + toleranceYards ||
-                vertex[2] < minY - toleranceYards || vertex[2] > maxY + toleranceYards)
+            if (vertex[0] < minX - adjacentAdtPadding || vertex[0] > maxX + adjacentAdtPadding ||
+                vertex[2] < minY - adjacentAdtPadding || vertex[2] > maxY + adjacentAdtPadding)
             {
                 throw new InvalidDataException(
-                    $"Terrain vertex ({vertex[0]:F3},{vertex[2]:F3}) lies outside requested ADT ({request.AdtX},{request.AdtY}) " +
+                    $"Terrain vertex ({vertex[0]:F3},{vertex[2]:F3}) lies more than one adjacent ADT outside requested ADT ({request.AdtX},{request.AdtY}) " +
                     $"world bounds X[{minX:F3},{maxX:F3}] Y[{minY:F3},{maxY:F3}].");
             }
         }

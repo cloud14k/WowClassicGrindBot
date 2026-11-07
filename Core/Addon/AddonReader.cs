@@ -29,15 +29,19 @@ public sealed partial class AddonReader : IAddonReader
     private readonly SpellBookReader spellBookReader;
     private readonly KeyBindingsReader keyBindingsReader;
     private readonly ActionBarTextureReader textureReader;
+    private readonly IProbeCapture? probeCapture;
 
     private bool awaitingReinitialization;
     private bool refreshInProgress;
     private bool expectedResetObserved;
+    private bool restrictedMode;
     private long reinitStartTime;
 
     public event Action? AddonDataChanged;
 
     public ManualResetEventSlim DataReady { get; }
+    public ManualResetEventSlim BotReady { get; } = new(false);
+    public bool CanRunBot => DataReady.IsSet || BotReady.IsSet;
 
     public RecordInt GlobalTime { get; }
 
@@ -46,9 +50,37 @@ public sealed partial class AddonReader : IAddonReader
     public AddonResetReason? LastResetReason { get; private set; }
     public bool SpellBookInitialized => spellBookReader.IsInitialized;
     public bool TextureInitialized => textureReader.IsInitialized;
-    public int BindingQueueRaw => reader.GetInt(106);
-    public int SpellBookQueueRaw => reader.GetInt(71);
-    public int TextureQueueRaw => reader.GetInt(107);
+    public string IncompleteReason
+    {
+        get
+        {
+            string reason = string.Empty;
+            if (HasRestrictedVitals(reader.Data)) reason = "生命或资源数据受限";
+            if (HasRestrictedActions(reader.Data)) reason += (reason.Length > 0 ? "、" : "") + "技能或攻击速度受限";
+            if (HasRestrictedCasts(reader.Data)) reason += (reason.Length > 0 ? "、" : "") + "施法数据受限";
+            if (HasRestrictedAuras(reader.Data)) reason += (reason.Length > 0 ? "、" : "") + "光环数据受限";
+            return reason.Length > 0 ? reason : "插件数据或初始化队列尚未就绪";
+        }
+    }
+    public string BotReadinessReason
+    {
+        get
+        {
+            if (DataReady.IsSet || BotReady.IsSet) return string.Empty;
+            if (!IsForeverClient(reader.Data)) return IncompleteReason;
+            ProbeObservation? probe = probeCapture?.ProbeObservation;
+            if (probe?.Health is null || probe.Power is null)
+                return "请显示 /fhprobe 面板并保持生命、资源条可见";
+            if (GetElapsedTime(GlobalTime.LastChanged) >= TimeSpan.FromSeconds(1))
+                return "插件帧已停止更新，请确认游戏与插件仍在运行";
+            if (!HasRestrictedWorldStateInitialized())
+                return "地图、职业或坐标数据尚未就绪";
+            return "无限服核心运行数据尚未就绪";
+        }
+    }
+    public int BindingQueueRaw => reader.Data.Length > 106 ? reader.GetInt(106) : -1;
+    public int SpellBookQueueRaw => reader.Data.Length > 71 ? reader.GetInt(71) : -1;
+    public int TextureQueueRaw => reader.Data.Length > 107 ? reader.GetInt(107) : -1;
 
     private int previousGlobalTime;
 
@@ -73,7 +105,8 @@ public sealed partial class AddonReader : IAddonReader
         KeyBindingsReader keyBindingsReader,
         ActionBarTextureReader textureReader,
         DataFrame[] frames,
-        IServiceProvider sp)
+        IServiceProvider sp,
+        IProbeCapture? probeCapture = null)
     {
         this.logger = logger;
         this.reader = reader;
@@ -84,6 +117,7 @@ public sealed partial class AddonReader : IAddonReader
         this.spellBookReader = spellBookReader;
         this.keyBindingsReader = keyBindingsReader;
         this.textureReader = textureReader;
+        this.probeCapture = probeCapture;
         DataReady = resetEvent;
 
         GlobalTime = new(frames.Length - 2);
@@ -95,6 +129,21 @@ public sealed partial class AddonReader : IAddonReader
     {
         IAddonDataProvider reader = this.reader;
         reader.UpdateData();
+
+        // A valid Forever frame can still have unavailable combat data. Clear
+        // readiness immediately, but keep clock and read-only metadata queues
+        // advancing so users can inspect spells, bindings and action textures.
+        bool restricted = HasRestrictedVitals(reader.Data) || HasRestrictedActions(reader.Data) || HasRestrictedAuras(reader.Data) || HasRestrictedCasts(reader.Data);
+        if (restricted)
+        {
+            DataReady.Reset();
+            if (GetElapsedTime(GlobalTime.LastChanged) >= TimeSpan.FromSeconds(1) ||
+                probeCapture?.ProbeObservation is not { Health: not null, Power: not null })
+                BotReady.Reset();
+            if (!restrictedMode)
+                ResetRestrictedOnlyReaders();
+        }
+        restrictedMode = restricted;
 
         long lastUpdate = GlobalTime.LastChanged;
 
@@ -155,54 +204,138 @@ public sealed partial class AddonReader : IAddonReader
 
         previousGlobalTime = GlobalTime.Value;
 
+        if (restricted)
+        {
+            // Keep the restricted-runtime allowlist fresh. Readers for aura
+            // state and action usability are intentionally excluded because
+            // the Forever client publishes sentinels for those cells.
+            UpdateRestrictedSafeReaders(reader);
+            UpdateTargetNames(restricted: true);
+            CompleteQueueReinitialization();
+            if (CanStartRestrictedBot()) BotReady.Set();
+            else BotReady.Reset();
+            return;
+        }
+
         ReadOnlySpan<IReader> span = readers.AsSpan();
         for (int i = 0; i < span.Length; i++)
         {
             span[i].Update(reader);
         }
 
+        UpdateTargetNames(restricted: false);
+
+        // Queue readers are useful metadata, but they are not required to accept
+        // a live frame. In particular, some clients delay or omit queue headers;
+        // keep consuming them in the background without holding Init/Start hostage.
+        CompleteQueueReinitialization();
+
+        DataReady.Set();
+        BotReady.Set();
+    }
+
+    private void UpdateRestrictedSafeReaders(IAddonDataProvider provider)
+    {
+        ReadOnlySpan<IReader> span = readers.AsSpan();
+        for (int i = 0; i < span.Length; i++)
+        {
+            IReader current = span[i];
+            if (current is PlayerReader or AddonBits or SpellInRange or Stance or CombatLog or TextReader or
+                EquipmentReader or BagReader or GossipReader or SpellBookReader or TalentReader or TrainerReader or
+                KeyBindingsReader or ActionBarTextureReader or ActionBarMacroReader or ActionBarCostReader or
+                ActionBarCooldownReader or ActionBarCastTimeReader or CastEventReader ||
+                current is ActionBarBits<ICurrentAction>)
+                current.Update(provider);
+        }
+    }
+
+    private void ResetRestrictedOnlyReaders()
+    {
+        ReadOnlySpan<IReader> span = readers.AsSpan();
+        for (int i = 0; i < span.Length; i++)
+        {
+            IReader current = span[i];
+            bool safe = current is PlayerReader or AddonBits or SpellInRange or Stance or CombatLog or TextReader or
+                EquipmentReader or BagReader or GossipReader or SpellBookReader or TalentReader or TrainerReader or
+                KeyBindingsReader or ActionBarTextureReader or ActionBarMacroReader or ActionBarCostReader or
+                ActionBarCooldownReader or ActionBarCastTimeReader or CastEventReader ||
+                current is ActionBarBits<ICurrentAction>;
+            if (!safe) current.Reset();
+        }
+    }
+
+    private void UpdateTargetNames(bool restricted)
+    {
         if (lastTargetGuid != playerReader.TargetGuid)
         {
             lastTargetGuid = playerReader.TargetGuid;
-
-            TargetName =
-                creatureDb.Entries.TryGetValue(playerReader.TargetId, out Creature c)
-                ? c.Name
-                : textReader.LastTargetName;
+            TargetName = restricted ? string.Empty :
+                creatureDb.Entries.TryGetValue(playerReader.TargetId, out Creature target)
+                    ? target.Name : textReader.LastTargetName;
         }
 
         if (lastMouseOverId != playerReader.MouseOverId)
         {
             lastMouseOverId = playerReader.MouseOverId;
-            MouseOverName =
-                creatureDb.Entries.TryGetValue(playerReader.MouseOverId, out Creature c)
-                ? c.Name
-                : string.Empty;
+            MouseOverName = restricted ? string.Empty :
+                creatureDb.Entries.TryGetValue(playerReader.MouseOverId, out Creature mouseOver)
+                    ? mouseOver.Name : string.Empty;
         }
-
-        // After FullReset, wait for queue-based readers to reinitialize
-        // before signaling DataReady. This pauses the GOAP agent until
-        // spell book, bindings, and textures have been repopulated.
-        if (awaitingReinitialization)
-        {
-            if (spellBookReader.IsInitialized &&
-                keyBindingsReader.IsInitialized &&
-                textureReader.IsInitialized)
-            {
-                awaitingReinitialization = false;
-                refreshInProgress = false;
-                expectedResetObserved = false;
-                float elapsed = (float)GetElapsedTime(reinitStartTime).TotalSeconds;
-                LogReinitComplete(logger, elapsed);
-            }
-            else
-            {
-                return;
-            }
-        }
-
-        DataReady.Set();
     }
+
+    private bool CanStartRestrictedBot()
+    {
+        if (!IsForeverClient(reader.Data) || probeCapture?.ProbeObservation is not { Health: not null, Power: not null })
+            return false;
+        if (GetElapsedTime(GlobalTime.LastChanged) >= TimeSpan.FromSeconds(1)) return false;
+        return HasRestrictedWorldStateInitialized();
+    }
+
+    private bool HasRestrictedWorldStateInitialized() =>
+        playerReader.UIMapId.Value != 0 && playerReader.Class is not UnitClass.None &&
+        float.IsFinite(playerReader.MapX) && float.IsFinite(playerReader.MapY) &&
+        playerReader.MapX is >= 0 and <= 100 && playerReader.MapY is >= 0 and <= 100;
+
+    private static bool IsForeverClient(ReadOnlySpan<int> data) => data.Length > 46 && data[46] % 100 == 20;
+
+    private bool CompleteQueueReinitialization()
+    {
+        if (!awaitingReinitialization) return true;
+        awaitingReinitialization = false;
+        refreshInProgress = false;
+        expectedResetObserved = false;
+        float elapsed = (float)GetElapsedTime(reinitStartTime).TotalSeconds;
+        LogReinitComplete(logger, elapsed,
+            spellBookReader.IsInitialized, keyBindingsReader.IsInitialized, textureReader.IsInitialized);
+        return true;
+    }
+
+    public static bool HasRestrictedVitals(ReadOnlySpan<int> data)
+    {
+        const int restricted = 16777215;
+        if (data.Length <= 90 || data[46] % 100 != 20) return false;
+        return data[10] == restricted || data[11] == restricted ||
+            data[12] == restricted || data[13] == restricted ||
+            data[14] == restricted || data[15] == restricted ||
+            data[18] == restricted || data[19] == restricted ||
+            data[38] == restricted || data[39] == restricted ||
+            data[89] == restricted || data[90] == restricted;
+    }
+
+    public static bool HasRestrictedActions(ReadOnlySpan<int> data)
+    {
+        if (data.Length <= 88 || data[46] % 100 != 20) return false;
+        for (int i = 30; i <= 34; i++)
+            if (data[i] == 16777215) return true;
+        return data[75] == 16777215 || data[88] == 16777215;
+    }
+
+    public static bool HasRestrictedCasts(ReadOnlySpan<int> data) =>
+        data.Length > 58 && data[46] % 100 == 20 &&
+        (data[53] == 16777215 || data[58] == 16777215);
+
+    public static bool HasRestrictedAuras(ReadOnlySpan<int> data) =>
+        data.Length > 100 && data[46] % 100 == 20 && (data[100] & (1 << 19)) != 0;
 
     public void SessionReset()
     {
@@ -236,6 +369,7 @@ public sealed partial class AddonReader : IAddonReader
         }
 
         DataReady.Reset();
+        BotReady.Reset();
         awaitingReinitialization = true;
         reinitStartTime = GetTimestamp();
         FullResetCount++;
@@ -269,6 +403,7 @@ public sealed partial class AddonReader : IAddonReader
     [LoggerMessage(
         EventId = 101,
         Level = LogLevel.Information,
-        Message = "Readers reinitialized after {elapsedSec:F1}s, resuming bot")]
-    static partial void LogReinitComplete(ILogger logger, float elapsedSec);
+        Message = "Core addon frame ready after {elapsedSec:F1}s; metadata queues initialized: spells={spellsReady}, bindings={bindingsReady}, textures={texturesReady}")]
+    static partial void LogReinitComplete(
+        ILogger logger, float elapsedSec, bool spellsReady, bool bindingsReady, bool texturesReady);
 }

@@ -64,7 +64,8 @@ public static class NavmeshTileBuilder
     /// <summary>The shipping configuration - TrinityCore-fidelity parameters.</summary>
     public static RcConfig CreateConfig(NavmeshBakeOptions? bake = null)
     {
-        return CreateConfig(NavmeshSettings.CellSize, RcPartition.WATERSHED, buildMeshDetail: true, bake);
+        return CreateConfig(NavmeshSettings.CellSize, RcPartition.WATERSHED, buildMeshDetail: true, bake,
+            NavmeshSettings.MaxSimplificationError);
     }
 
     /// <summary>
@@ -72,7 +73,7 @@ public static class NavmeshTileBuilder
     /// the cell count per tile follows from the cell size.
     /// </summary>
     public static RcConfig CreateConfig(float cellSize, RcPartition partition, bool buildMeshDetail,
-        NavmeshBakeOptions? bake = null)
+        NavmeshBakeOptions? bake = null, float? maxSimplificationError = null)
     {
         bake ??= new NavmeshBakeOptions();
 
@@ -87,7 +88,7 @@ public static class NavmeshTileBuilder
             bake.WalkableSlope,
             NavmeshSettings.AgentHeight, bake.AgentRadius, bake.AgentMaxClimb,
             NavmeshSettings.MinRegionAreaWorld, NavmeshSettings.MergeRegionAreaWorld,
-            NavmeshSettings.MaxEdgeLenWorld, NavmeshSettings.MaxSimplificationError,
+            NavmeshSettings.MaxEdgeLenWorld, maxSimplificationError ?? NavmeshSettings.MaxSimplificationError,
             NavmeshSettings.VertsPerPoly,
             NavmeshSettings.DetailSampleDistFactor, NavmeshSettings.DetailSampleMaxErrorFactor,
             filterLowHangingObstacles: true, filterLedgeSpans: true, filterWalkableLowHeightSpans: true,
@@ -122,7 +123,8 @@ public static class NavmeshTileBuilder
 
     public static NavmeshTileBakeResult BakeWithResult(TileGeometry geom, int dtTileX, int dtTileZ,
         RcContext ctx, RcConfig cfg,
-        NavmeshBakeOptions? bake = null)
+        NavmeshBakeOptions? bake = null,
+        int contourBuildFlags = RcBuildContoursFlags.RC_CONTOUR_TESS_WALL_EDGES)
     {
         ArgumentNullException.ThrowIfNull(geom);
         ArgumentNullException.ThrowIfNull(ctx);
@@ -187,7 +189,7 @@ public static class NavmeshTileBuilder
 
         RcContourSet cset = RcContours.BuildContours(ctx, chf,
             cfg.MaxSimplificationError, cfg.MaxEdgeLen,
-            RcBuildContoursFlags.RC_CONTOUR_TESS_WALL_EDGES);
+            contourBuildFlags);
 
         probe = ProbeReport("contours", probe);
 

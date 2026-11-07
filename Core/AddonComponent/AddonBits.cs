@@ -12,6 +12,10 @@ public sealed class AddonBits : IReader, IGameMenuWindowShown
     private BitVector32 v2;
     private BitVector32 v3;
 
+    private readonly IProbeCapture? probeCapture;
+
+    public AddonBits(IProbeCapture? probeCapture = null) => this.probeCapture = probeCapture;
+
     public AddonBits() { }
 
     public void Update(IAddonDataProvider reader)
@@ -25,6 +29,10 @@ public sealed class AddonBits : IReader, IGameMenuWindowShown
         // is dead even if that event ran before UnitIsDead became true.
         if (Target() && reader.GetInt(57) != 0 &&
             reader.GetInt(18) > 0 && reader.GetInt(19) == 0)
+            v1[Mask._1] = true;
+
+        ProbeObservation? observation = probeCapture?.ProbeObservation;
+        if (Target() && observation?.TargetGuid == reader.GetInt(57) && observation.Target is <= 0.005f)
             v1[Mask._1] = true;
     }
 

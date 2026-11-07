@@ -33,8 +33,8 @@ $activeRows = @($rows | Select-Object -Skip 1 | Where-Object { $_ } | ForEach-Ob
             Version = $fields[$indices['Version']]
         }
     }
-} | Where-Object { $_.Product -eq 'wow_cn_beta' })
-if ($activeRows.Count -ne 1) { throw "Expected exactly one active wow_cn_beta product; found $($activeRows.Count)." }
+} | Where-Object { $_.Product -in @('wow_cn_beta', 'wowf') })
+if ($activeRows.Count -ne 1) { throw "Expected exactly one active Forever product (wow_cn_beta or wowf); found $($activeRows.Count)." }
 $clientProduct = $activeRows[0].Product
 $clientVersion = $activeRows[0].Version
 $versionParts = $clientVersion.Split('.')

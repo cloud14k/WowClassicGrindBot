@@ -885,6 +885,10 @@ public sealed partial class RequirementFactory
         PowerType.HealthCost => playerReader.HealthCurrent,
         PowerType.HolyPower or
         PowerType.ComboPoints => playerReader.ComboPoints,
+        // Happiness is a legacy pet resource and is not exposed as a numeric
+        // player power by PlayerReader. Treat it as unavailable rather than
+        // allowing requirement display/evaluation to crash the Blazor circuit.
+        PowerType.Happiness => static () => 0,
         _ => throw new NotImplementedException($"{type.ToString()}"),
     };
 

@@ -11,6 +11,9 @@ public sealed class ConfigAddonReader : IAddonReader
     public string TargetName => throw new NotImplementedException();
 
     public ManualResetEventSlim DataReady { get; }
+    public ManualResetEventSlim BotReady { get; }
+    public bool CanRunBot => BotReady.IsSet;
+    public string BotReadinessReason => CanRunBot ? string.Empty : "插件帧尚未就绪";
 
     public event Action? AddonDataChanged;
 
@@ -18,12 +21,16 @@ public sealed class ConfigAddonReader : IAddonReader
     {
         this.reader = reader;
         DataReady = resetEvent;
+        BotReady = resetEvent;
     }
 
     public void FullReset()
     {
-        throw new NotImplementedException();
+        DataReady.Reset();
+        BotReady.Reset();
     }
+
+    public void BeginRefresh() => FullReset();
 
     public void Update()
     {

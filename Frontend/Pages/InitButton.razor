@@ -1,5 +1,7 @@
 ﻿@using System
 @inject IAddonReader addonReader
+@inject AddonConfigurator addonConfigurator
+@inject ExecGameCommand exec
 @inject WowProcessInput wowInput
 
 <Button Color="ButtonColor.Primary" @onpointerup="InitState">
@@ -9,7 +11,11 @@
 @code {
     private void InitState()
     {
-        addonReader.FullReset();
-        wowInput.PressFlushKey();
+        addonReader.BeginRefresh();
+        string command = addonConfigurator.Config.CommandFlush;
+        if (!string.IsNullOrWhiteSpace(command))
+            exec.Run("/" + command, "Request addon state refresh");
+        else
+            wowInput.PressFlushKey();
     }
 }

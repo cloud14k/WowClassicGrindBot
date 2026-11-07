@@ -111,6 +111,16 @@ function DataToColor:InitActionBarTextureQueue()
     end
 end
 
+-- Re-send the current action bar texture map without rebuilding other queues.
+function DataToColor:ResendActionBarTextureQueue()
+    DataToColor.actionBarTextureQueue:clear()
+    textureCache = {}
+    if DataToColor.InvalidateFrameCache then
+        DataToColor:InvalidateFrameCache(107)
+    end
+    DataToColor:InitActionBarTextureQueue()
+end
+
 -- Checks a specific slot for texture change and pushes if changed
 function DataToColor:CheckActionBarTextureChange(slot)
     local index = SlotToIndex[slot]

@@ -18,6 +18,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using SixLabors.ImageSharp.Advanced;
 
 namespace CoreTests;
 
@@ -83,10 +84,13 @@ internal static class Test_Pull
             screen = root.GetRequiredService<IWowScreen>();
             AddonReader addonReader = root.GetRequiredService<AddonReader>();
             KeyBindingsReader keyBindingsReader = root.GetRequiredService<KeyBindingsReader>();
+            ActionBarTextureReader textureReader = root.GetRequiredService<ActionBarTextureReader>();
             WowProcessInput flushInput = root.GetRequiredService<WowProcessInput>();
+            IAddonDataProvider provider = root.GetRequiredService<IAddonDataProvider>();
             npcNameFinder = root.GetRequiredService<NpcNameFinder>();
             AddonBits bits = root.GetRequiredService<AddonBits>();
             PlayerReader playerReader = root.GetRequiredService<PlayerReader>();
+            bool foreverClient = StartupClientVersion.IsForeverProduct(environment.Process.ClientProduct);
             environment.MarkReaderGraphInitialized();
 
             cancelHandler = (_, e) =>
@@ -97,16 +101,48 @@ internal static class Test_Pull
             };
             Console.CancelKeyPress += cancelHandler;
 
-            bool readersReady = AddonRefreshHelper.RefreshAddonAndWaitForReaders(
-                screen,
-                addonReader,
-                flushInput,
-                keyBindingsReader,
-                environment.Cancellation.Token,
-                AddonRefreshHelper.DefaultTimeoutMs,
-                null,
-                out AddonRefreshStats refreshStats,
-                out string keyBindingsError);
+            Action? bindingRequest = null;
+            if (foreverClient)
+            {
+                AddonConfig addonConfig = AddonConfig.Load();
+                string commandName = addonConfig.CommandReadQueues;
+                if (addonConfig.IsDefault() || commandName.Length > 64 ||
+                    !commandName.All(char.IsAsciiLetterOrDigit))
+                    throw new InvalidOperationException("Addon read-queues slash command configuration is missing or invalid.");
+                bindingRequest = () =>
+                {
+                    bool ChatOpen() => (provider.GetInt(100) & (1 << 9)) != 0;
+                    if (ChatOpen()) throw new InvalidOperationException("Chat input was already open.");
+                    flushInput.PressFixed(ConsoleKey.Enter, 70, environment.Cancellation.Token);
+                    Stopwatch chatWait = Stopwatch.StartNew();
+                    while (!ChatOpen() && chatWait.ElapsedMilliseconds < 2000 && !environment.Cancellation.IsCancellationRequested)
+                        environment.Cancellation.Token.WaitHandle.WaitOne(25);
+                    if (!ChatOpen()) throw new InvalidOperationException("Could not confirm that game chat opened; no command was entered.");
+                    flushInput.SendText("/" + commandName);
+                    if (!ChatOpen()) throw new InvalidOperationException("Chat closed while entering the addon command.");
+                    flushInput.PressFixed(ConsoleKey.Enter, 70, environment.Cancellation.Token);
+                };
+            }
+
+            bool readersReady;
+            AddonRefreshStats refreshStats;
+            string keyBindingsError;
+            if (foreverClient)
+            {
+                readersReady = AddonRefreshHelper.RequestBindingsAndWait(
+                    screen, addonReader, flushInput, keyBindingsReader,
+                    environment.Cancellation.Token,
+                    AddonRefreshHelper.DefaultTimeoutMs, bindingRequest!,
+                    out refreshStats, out keyBindingsError, textureReader);
+            }
+            else
+            {
+                readersReady = AddonRefreshHelper.RefreshAddonAndWaitForReaders(
+                    screen, addonReader, flushInput, keyBindingsReader,
+                    environment.Cancellation.Token,
+                    AddonRefreshHelper.DefaultTimeoutMs, null,
+                    out refreshStats, out keyBindingsError);
+            }
 
             logger.LogInformation(
                 "PULL INITIALIZATION refresh: Ready={Ready}; Updates={UpdateCount}; " +
@@ -143,12 +179,23 @@ internal static class Test_Pull
             // The official refresh must be the first reader-driving operation
             // in this test. Once the queue readers are ready, confirm the live
             // player fields needed to select the class profile.
-            if (!WaitForPlayerData(
-                    screen,
-                    addonReader,
-                    playerReader,
-                    environment.Cancellation.Token,
-                    out string playerDataError))
+            bool playerReady;
+            string playerDataError;
+            if (foreverClient)
+            {
+                if (!GameTestEnvironment.TryLoadFrameConfig(out DataFrame[] frames, out string frameError))
+                    throw new InvalidOperationException(frameError);
+                playerReady = WaitForForeverPlayerPosition(
+                    screen, provider, addonReader, playerReader, bits, frames,
+                    environment.Cancellation.Token, out playerDataError);
+            }
+            else
+            {
+                playerReady = WaitForPlayerData(
+                    screen, addonReader, playerReader,
+                    environment.Cancellation.Token, out playerDataError);
+            }
+            if (!playerReady)
             {
                 PullFail($"Addon state did not update ({playerDataError})");
                 return;
@@ -204,6 +251,10 @@ internal static class Test_Pull
                 screen,
                 addonReader,
                 npcNameFinder,
+                foreverClient ? provider : null,
+                foreverClient ? playerReader : null,
+                foreverClient ? bits : null,
+                foreverClient ? combatLog : null,
                 updateCancellation.Token);
 
             Console.WriteLine("Phase 2: Acquiring enemy target");
@@ -225,12 +276,14 @@ internal static class Test_Pull
 
             if (!targetReady)
             {
-                PullFail("No valid enemy target", bits, playerReader, combatLog, null, targetTimer.ElapsedMilliseconds);
+                PullFail(
+                    "No valid enemy target (put a living hostile within view and Tab-target range)",
+                    bits, playerReader, combatLog, null, targetTimer.ElapsedMilliseconds);
                 return;
             }
 
             int targetGuid = playerReader.TargetGuid;
-            PrintTargetAcquired(addonReader, playerReader, bits);
+            PrintTargetAcquired(addonReader, playerReader, bits, foreverClient);
 
             Console.WriteLine("Phase 3: Starting production pull");
             PullSnapshot before = Capture(playerReader, bits);
@@ -307,14 +360,14 @@ internal static class Test_Pull
             if (pullPassed)
             {
                 Console.WriteLine("PULL PASS");
-                Console.WriteLine($"Target Name: {addonReader.TargetName}");
+                Console.WriteLine($"Target Name: {(foreverClient ? "unavailable (restricted frame)" : addonReader.TargetName)}");
                 Console.WriteLine($"Target ID: {playerReader.TargetId}");
                 Console.WriteLine($"Pull Action: {pullAction ?? FormatActions(classConfig.Pull.Sequence)}");
                 Console.WriteLine($"Player In Combat: {after.PlayerInCombat}");
                 Console.WriteLine($"Target In Combat: {after.TargetInCombat}");
                 Console.WriteLine($"Auto Attacking: {after.AutoAttacking}");
-                Console.WriteLine($"Target Health Before: {before.TargetHealth}");
-                Console.WriteLine($"Target Health After: {after.TargetHealth}");
+                Console.WriteLine($"Target Health Before: {FormatHealth(before.TargetHealth)}");
+                Console.WriteLine($"Target Health After: {FormatHealth(after.TargetHealth)}");
                 Console.WriteLine($"Elapsed: {pullTimer.ElapsedMilliseconds} ms");
                 Environment.ExitCode = 0;
             }
@@ -501,14 +554,20 @@ internal static class Test_Pull
     private static void PrintTargetAcquired(
         AddonReader addonReader,
         PlayerReader playerReader,
-        AddonBits bits)
+        AddonBits bits,
+        bool restrictedData)
     {
         Console.WriteLine("TARGET ACQUIRED");
-        Console.WriteLine($"Target Name: {addonReader.TargetName}");
+        Console.WriteLine($"Target Name: {(restrictedData ? "unavailable (restricted frame)" : addonReader.TargetName)}");
         Console.WriteLine($"Target ID: {playerReader.TargetId}");
         Console.WriteLine($"Target GUID: {playerReader.TargetGuid}");
-        Console.WriteLine($"Level: {playerReader.TargetLevel}");
-        Console.WriteLine($"Health: {playerReader.TargetHealth()}/{playerReader.TargetMaxHealth()} ({playerReader.TargetHealthPercent()}%)");
+        if (restrictedData)
+            Console.WriteLine("Level/Health: unavailable (restricted by the Forever client)");
+        else
+        {
+            Console.WriteLine($"Level: {playerReader.TargetLevel}");
+            Console.WriteLine($"Health: {FormatHealth(playerReader.TargetHealth())}/{FormatHealth(playerReader.TargetMaxHealth())} ({FormatHealth(playerReader.TargetHealthPercent())}%)");
+        }
         Console.WriteLine($"Hostile: {bits.Target_Hostile()}");
         Console.WriteLine($"Dead: {bits.Target_Dead()}");
     }
@@ -538,7 +597,7 @@ internal static class Test_Pull
     private static void PrintSnapshot(PullSnapshot snapshot)
     {
         Console.WriteLine($"Target: {snapshot.HasTarget}");
-        Console.WriteLine($"Target HP: {snapshot.TargetHealth}");
+        Console.WriteLine($"Target HP: {FormatHealth(snapshot.TargetHealth)}");
         Console.WriteLine($"PlayerInCombat: {snapshot.PlayerInCombat}");
         Console.WriteLine($"TargetInCombat: {snapshot.TargetInCombat}");
         Console.WriteLine($"AutoAttacking: {snapshot.AutoAttacking}");
@@ -557,7 +616,7 @@ internal static class Test_Pull
         if (previous.MeleeSwinging != current.MeleeSwinging)
             Console.WriteLine($"MeleeSwinging: {previous.MeleeSwinging} -> {current.MeleeSwinging}");
         if (previous.TargetHealth != current.TargetHealth)
-            Console.WriteLine($"Target HP: {previous.TargetHealth} -> {current.TargetHealth}");
+            Console.WriteLine($"Target HP: {FormatHealth(previous.TargetHealth)} -> {FormatHealth(current.TargetHealth)}");
         if (previous.MinRange != current.MinRange || previous.MaxRange != current.MaxRange)
             Console.WriteLine(
                 $"Distance/Range: {previous.MinRange}-{previous.MaxRange} -> " +
@@ -568,6 +627,10 @@ internal static class Test_Pull
         IWowScreen screen,
         AddonReader addonReader,
         NpcNameFinder npcNameFinder,
+        IAddonDataProvider? restrictedProvider,
+        PlayerReader? restrictedPlayerReader,
+        AddonBits? restrictedBits,
+        CombatLog? restrictedCombatLog,
         CancellationToken token)
     {
         Thread thread = new(() =>
@@ -576,6 +639,13 @@ internal static class Test_Pull
             {
                 screen.Update();
                 addonReader.Update();
+                if (restrictedProvider is not null)
+                {
+                    restrictedPlayerReader!.UpdatePositionIdentity(restrictedProvider);
+                    restrictedPlayerReader.Level.Update(restrictedProvider);
+                    restrictedBits!.Update(restrictedProvider);
+                    restrictedCombatLog!.Update(restrictedProvider);
+                }
                 if (screen.Enabled)
                     npcNameFinder.Update();
 
@@ -624,6 +694,77 @@ internal static class Test_Pull
         return false;
     }
 
+    private static bool WaitForForeverPlayerPosition(
+        IWowScreen screen,
+        IAddonDataProvider provider,
+        AddonReader addonReader,
+        PlayerReader playerReader,
+        AddonBits bits,
+        DataFrame[] frames,
+        CancellationToken token,
+        out string error)
+    {
+        Stopwatch timer = Stopwatch.StartNew();
+        int lastClock = -1;
+        screen.Enabled = true;
+        while (timer.ElapsedMilliseconds < PreflightTimeoutMs && !token.IsCancellationRequested)
+        {
+            try
+            {
+                screen.Update();
+                var image = screen.ScreenImage;
+                if (frames.Length < 2 || (uint)frames[0].X >= image.Width || (uint)frames[0].Y >= image.Height ||
+                    (uint)frames[^1].X >= image.Width || (uint)frames[^1].Y >= image.Height)
+                {
+                    error = "Frame configuration is outside the captured screen.";
+                    return false;
+                }
+                var first = image.DangerousGetPixelRowMemory(frames[0].Y).Span[frames[0].X];
+                var last = image.DangerousGetPixelRowMemory(frames[^1].Y).Span[frames[^1].X];
+                if ((first.R | first.G | first.B) != 0 ||
+                    ((last.R << 16) | (last.G << 8) | last.B) != 2000001)
+                {
+                    error = "Addon frame markers are invalid.";
+                    return false;
+                }
+
+                addonReader.Update();
+                int clock = addonReader.GlobalTime.Value;
+                if (clock > 0 && clock != lastClock)
+                {
+                    lastClock = clock;
+                    playerReader.UpdatePositionIdentity(provider);
+                    playerReader.Level.Update(provider);
+                    bits.Update(provider);
+                    float x = playerReader.MapX;
+                    float y = playerReader.MapY;
+                    float direction = playerReader.Direction;
+                    if (playerReader.UIMapId.Value > 0 &&
+                        float.IsFinite(x) && x is >= 0 and <= 100 &&
+                        float.IsFinite(y) && y is >= 0 and <= 100 &&
+                        float.IsFinite(direction) && direction is >= 0 and <= 6.284f)
+                    {
+                        error = string.Empty;
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                error = $"Could not read Forever player position: {ex.Message}";
+                return false;
+            }
+
+            token.WaitHandle.WaitOne(UpdateIntervalMs);
+        }
+
+        error = $"No valid advancing Forever position frame after {PreflightTimeoutMs} ms (UIMapId={playerReader.UIMapId.Value}).";
+        return false;
+    }
+
+    private static string FormatHealth(int value) =>
+        value == 16777215 ? "unavailable" : value.ToString();
+
     private static bool HasValidTarget(AddonBits bits) =>
         bits.Target() && bits.Target_NotDead() && bits.Target_Hostile();
 
@@ -645,7 +786,7 @@ internal static class Test_Pull
         Console.WriteLine($"PlayerInCombat: {bits.Combat()}");
         Console.WriteLine($"TargetInCombat: {bits.Target_Combat()}");
         Console.WriteLine($"AutoAttacking: {bits.Auto_Attack()}");
-        Console.WriteLine($"Target HP: {playerReader.TargetHealth()}");
+        Console.WriteLine($"Target HP: {FormatHealth(playerReader.TargetHealth())}");
         Console.WriteLine($"Action: {action ?? "<none>"}");
         Console.WriteLine($"ToPullContainsTarget: {combatLog.ToPull.Contains(playerReader.TargetGuid)}");
         Console.WriteLine($"Timeout: {timeoutMs} ms");

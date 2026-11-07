@@ -56,7 +56,7 @@ public sealed class AiLootExecutor(
                 {
                     targeting.WaitForUpdate(token);
                     ReadOnlySpan<CursorType> cursors = [CursorType.Loot, CursorType.Vendor];
-                    targeting.FindBy(cursors, token);
+                    targeting.FindBy(cursors, token, rightClick: true);
                     wait.Update(token);
                 }
                 finally

@@ -8,29 +8,54 @@ local UnitLevel = UnitLevel
 
 local UnitChannelInfo = UnitChannelInfo
 local UnitCastingInfo = UnitCastingInfo
-local GetSpellInfo = GetSpellInfo or function(spellID)
-  local info = C_Spell.GetSpellInfo(spellID)
-  if info then
-    return info.name, nil, info.iconID, info.castTime, info.minRange, info.maxRange, info.spellID
+local LegacyGetSpellInfo = GetSpellInfo
+DataToColor.GetSpellInfo = function(spellID)
+  if C_Spell and C_Spell.GetSpellInfo then
+    local info = C_Spell.GetSpellInfo(spellID)
+    if info then
+      return info.name, nil, info.iconID, info.castTime, info.minRange, info.maxRange, info.spellID
+    end
   end
+  if LegacyGetSpellInfo then return LegacyGetSpellInfo(spellID) end
 end
-DataToColor.GetSpellInfo = GetSpellInfo
-DataToColor.GetItemInfo = GetItemInfo or (C_Item and C_Item.GetItemInfo)
+local GetSpellInfo = DataToColor.GetSpellInfo
+DataToColor.GetItemInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
 
 -- Preserve the legacy tuple shape for callers while using the modern aura API.
 -- Secret aura data cannot be interpreted by Lua; leave it unavailable.
 local function ModernAura(unit, index, filter)
+  if not (C_UnitAuras and C_UnitAuras.GetAuraDataByIndex) then return nil end
   local aura = C_UnitAuras.GetAuraDataByIndex(unit, index, filter)
-  if (issecretvalue and issecretvalue(aura)) or not aura or (issecretvalue and (issecretvalue(aura.name)
+  if issecretvalue and issecretvalue(aura) then
+    DataToColor.AuraDataRestricted = true
+    return nil
+  end
+  if not aura then return nil end
+  if issecretvalue and (issecretvalue(aura.name)
       or issecretvalue(aura.icon) or issecretvalue(aura.applications)
-      or issecretvalue(aura.duration) or issecretvalue(aura.expirationTime))) then
+      or issecretvalue(aura.duration) or issecretvalue(aura.expirationTime)
+      or issecretvalue(aura.dispelName) or issecretvalue(aura.sourceUnit)
+      or issecretvalue(aura.spellId)) then
+    -- Sticky for this addon session: a later empty scan does not prove that
+    -- earlier cached state is complete. Reload resets it.
+    DataToColor.AuraDataRestricted = true
     return nil
   end
   return aura.name, aura.icon, aura.applications, aura.dispelName, aura.duration,
       aura.expirationTime, aura.sourceUnit, nil, nil, aura.spellId
 end
-DataToColor.UnitBuff = UnitBuff or function(unit, index) return ModernAura(unit, index, "HELPFUL") end
-DataToColor.UnitDebuff = UnitDebuff or function(unit, index) return ModernAura(unit, index, "HARMFUL") end
+DataToColor.UnitBuff = function(unit, index)
+  if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
+    return ModernAura(unit, index, "HELPFUL")
+  end
+  if UnitBuff then return UnitBuff(unit, index) end
+end
+DataToColor.UnitDebuff = function(unit, index)
+  if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
+    return ModernAura(unit, index, "HARMFUL")
+  end
+  if UnitDebuff then return UnitDebuff(unit, index) end
+end
 
 local WOW_PROJECT_ID = WOW_PROJECT_ID or -1 -- -1 = Legacy client (old retail)
 local WOW_PROJECT_CLASSIC = WOW_PROJECT_CLASSIC
@@ -137,6 +162,9 @@ else
       n1, n2, n3, n4, n5, n6, n7, n8, n9 = UnitCastingInfo(unit)
     end
 
+    if issecretvalue and issecretvalue(n9) then
+      return n1, n2, n3, n4, n5, n6, n7, n8, n9
+    end
     if not n9 then
       return n1, n2, n3, n4, n5, n6, n7, nil, n8
     end
@@ -170,6 +198,9 @@ else
       n1, n2, n3, n4, n5, n6, n7, n8 = UnitChannelInfo(unit)
     end
 
+    if issecretvalue and issecretvalue(n8) then
+      return n1, n2, n3, n4, n5, n6, n7, n8
+    end
     if not n8 then
       return n1, n2, n3, n4, n5, n6, nil, n7
     end
@@ -215,7 +246,13 @@ end
 ------------------------------------------------------------
 
 if GetSpellPowerCost or (C_Spell and C_Spell.GetSpellPowerCost) then
-    DataToColor.GetSpellPowerCost = GetSpellPowerCost or C_Spell.GetSpellPowerCost
+    DataToColor.GetSpellPowerCost = function(spellID)
+        if C_Spell and C_Spell.GetSpellPowerCost then
+            local costs = C_Spell.GetSpellPowerCost(spellID)
+            if costs ~= nil then return costs end
+        end
+        if GetSpellPowerCost then return GetSpellPowerCost(spellID) end
+    end
 elseif hasLongSpellInfo then
     -- Reused across calls: this runs per action bar slot on every
     -- ACTIONBAR_SLOT_CHANGED and the caller only reads it inside the loop.
@@ -431,22 +468,23 @@ end
 -- Legacy clients use old API, newer clients may use C_Container
 --------------------------------------------------------------------------------
 
-DataToColor.GetContainerNumSlots = GetContainerNumSlots or C_Container.GetContainerNumSlots
-DataToColor.GetContainerItemInfo = GetContainerItemInfo or
+local Container = C_Container
+DataToColor.GetContainerNumSlots = (Container and Container.GetContainerNumSlots) or GetContainerNumSlots
+DataToColor.GetContainerItemInfo = (Container and Container.GetContainerItemInfo) and
     function(bagID, slot)
-      local o = C_Container.GetContainerItemInfo(bagID, slot)
+      local o = Container.GetContainerItemInfo(bagID, slot)
       if o == nil then return nil end
-      return o.iconFileID, o.stackCount, o.isLocked, o.quality, o.isReadable, o.hasLoot, o.hyperlink, o.isFiltered,
+      local link = Container.GetContainerItemLink and Container.GetContainerItemLink(bagID, slot) or o.hyperlink
+      return o.iconFileID, o.stackCount, o.isLocked, o.quality, o.isReadable, o.hasLoot, link, o.isFiltered,
           o.hasNoValue, o.itemID, o.isBound
-    end
+    end or GetContainerItemInfo
+DataToColor.GetContainerNumFreeSlots = (Container and Container.GetContainerNumFreeSlots) or GetContainerNumFreeSlots
+DataToColor.GetContainerItemLink = (Container and Container.GetContainerItemLink) or GetContainerItemLink
+DataToColor.PickupContainerItem = (Container and Container.PickupContainerItem) or PickupContainerItem
+DataToColor.UseContainerItem = (Container and Container.UseContainerItem) or UseContainerItem
+DataToColor.ContainerIDToInventoryID = (Container and Container.ContainerIDToInventoryID) or ContainerIDToInventoryID
 
-DataToColor.GetContainerNumFreeSlots = GetContainerNumFreeSlots or C_Container.GetContainerNumFreeSlots
-DataToColor.GetContainerItemLink = GetContainerItemLink or C_Container.GetContainerItemLink
-DataToColor.PickupContainerItem = PickupContainerItem or C_Container.PickupContainerItem
-DataToColor.UseContainerItem = UseContainerItem or C_Container.UseContainerItem
-DataToColor.ContainerIDToInventoryID = ContainerIDToInventoryID or C_Container.ContainerIDToInventoryID
-
-DataToColor.GetGossipOptions = GetGossipOptions or C_GossipInfo.GetOptions
+DataToColor.GetGossipOptions = (C_GossipInfo and C_GossipInfo.GetOptions) or GetGossipOptions
 
 --------------------------------------------------------------------------------
 --------------------------------------------------------------------------------
@@ -578,7 +616,8 @@ DataToColor.UnitLevelSafe = function(unit, playerLevel)
   return level
 end
 
-local IS_LEGACY_GOSSIP = type(_G.GetNumGossipOptions) == "function" and type(DataToColor.GetGossipOptions) == "function"
+local IS_LEGACY_GOSSIP = not (C_GossipInfo and C_GossipInfo.GetOptions) and
+    type(_G.GetNumGossipOptions) == "function" and type(DataToColor.GetGossipOptions) == "function"
 
 DataToColor.OnGossipShow = function(event)
   if IS_LEGACY_GOSSIP then

@@ -28,6 +28,12 @@ public sealed class AddonConfig
     public string CommandBindings => Command + "bindings";
 
     [JsonIgnore]
+    public string CommandReadBindings => Command + "readbindings";
+
+    [JsonIgnore]
+    public string CommandReadQueues => Command + "readqueues";
+
+    [JsonIgnore]
     public string CommandActions => Command + "actions";
 
     public bool IsDefault()

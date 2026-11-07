@@ -32,6 +32,7 @@ ActionBarTextures.lua
 ActionBarMacros.lua
 
 DataToColor.lua
+ForeverProbe.lua
 
 SellJunk.lua
 Mail.lua

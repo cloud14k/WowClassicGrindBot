@@ -242,6 +242,9 @@ powershell -ExecutionPolicy Bypass -File Utilities/ForeverGeometryTool/scripts/e
 The extraction script validates active Product/Build from `.build.info`, checks
 the selected tile in the MapID's WDT, checks that the generated `.tilelist`
 contains exactly one ADT, and records separate logs under the selected output.
+It accepts both the Forever beta product `wow_cn_beta` and the live product
+`wowf`. Geometry and navmesh caches remain separated by product and build; a
+beta or older-client cache must not be substituted for a live-client cache.
 It rejects unexpected `.map` or raw geometry files and verifies that raw mode
 did not produce `.mmtile`. To reproduce on a machine with an empty `tmp/`, first
 provide Boost 1.86 headers/libraries and OpenSSL 3.3.2 headers/libraries at the

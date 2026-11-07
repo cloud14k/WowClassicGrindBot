@@ -13,8 +13,13 @@ using SharedLib.Extensions;
 using System;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
+using System.Linq;
 using System.Numerics;
+using System.Text.Json;
 using System.Threading;
+using PPather;
+using PPather.Navmesh;
 
 namespace CoreTests;
 
@@ -49,7 +54,40 @@ internal static class Test_MoveTo
 
         try
         {
-            if (!TryParseCommand(args, out MoveCommand command, out string parseError))
+            bool dryRun = args.Contains("--dry-run", StringComparer.OrdinalIgnoreCase);
+            string? regionFile = null;
+            string? inputSettingsPath = null;
+            var commandArgs = new System.Collections.Generic.List<string>();
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i].Equals("--dry-run", StringComparison.OrdinalIgnoreCase)) continue;
+                if (args[i].Equals("--region", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    regionFile = args[++i];
+                    continue;
+                }
+                if (args[i].Equals("--input-settings", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    inputSettingsPath = args[++i];
+                    continue;
+                }
+                commandArgs.Add(args[i]);
+            }
+            // The live Forever tester should work with its short documented form.
+            // BaoServer's local pinned region and Windows-message input profile are
+            // the defaults; callers can still override either explicitly.
+            if (regionFile is null && File.Exists("moveto-region.json"))
+                regionFile = "moveto-region.json";
+            if (inputSettingsPath is null && File.Exists("moveto-windows.json"))
+                inputSettingsPath = "moveto-windows.json";
+            NavmeshQueryOptions? queryOptions = regionFile is null ? null : new()
+            {
+                ForeverRegion = JsonSerializer.Deserialize<ForeverNavmeshRegionOptions>(File.ReadAllText(regionFile))
+                    ?? throw new InvalidDataException("Region configuration is empty.")
+            };
+            if (dryRun && queryOptions is null)
+                throw new ArgumentException("--dry-run requires a local moveto-region.json or --region <file>.");
+            if (!TryParseCommand(commandArgs.ToArray(), out MoveCommand command, out string parseError))
             {
                 PrintUsage(parseError);
                 return;
@@ -60,7 +98,7 @@ internal static class Test_MoveTo
                     loggerFactory,
                     useDxgi,
                     out environment,
-                    out string environmentReason))
+                    out string environmentReason, queryOptions, inputSettingsPath))
             {
                 Fail(environmentReason);
                 return;
@@ -72,7 +110,24 @@ internal static class Test_MoveTo
             PlayerReader playerReader = root.GetRequiredService<PlayerReader>();
             environment.MarkReaderGraphInitialized();
 
-            if (!WaitForPlayerData(
+            MovePositionGate? positionGate = null;
+            if (queryOptions is not null)
+            {
+                if (!StartupClientVersion.IsForeverProduct(environment.Process.ClientProduct))
+                    throw new InvalidOperationException("Regional movement mode requires a recognized Forever client.");
+                if (!GameTestEnvironment.TryLoadFrameConfig(out DataFrame[] frames, out string frameError))
+                    throw new InvalidOperationException(frameError);
+                positionGate = new(screen, root.GetRequiredService<IAddonDataProvider>(), addonReader, playerReader,
+                    root.GetRequiredService<AddonBits>(), root.GetRequiredService<WorldMapAreaDB>(), frames);
+                screen.Enabled = true;
+                Stopwatch wait = Stopwatch.StartNew();
+                string positionError = "No valid frame.";
+                while (wait.ElapsedMilliseconds < PreflightTimeoutMs && !positionGate.Update(out positionError))
+                    environment.Cancellation.Token.WaitHandle.WaitOne(50);
+                if (!string.IsNullOrEmpty(positionError))
+                    throw new InvalidOperationException(positionError);
+            }
+            else if (!WaitForPlayerData(
                     screen,
                     addonReader,
                     playerReader,
@@ -83,10 +138,125 @@ internal static class Test_MoveTo
                 return;
             }
 
+            if (positionGate is not null && !dryRun)
+            {
+                InputBackendSettings backendSettings = root.GetRequiredService<InputBackendSettings>();
+                if (backendSettings.Backend == "Hid")
+                {
+                    Console.WriteLine("MoveTo: waiting up to 60 seconds for the WoW window to receive focus.");
+                    Stopwatch focusWait = Stopwatch.StartNew();
+                    bool foreground = false;
+                    while (focusWait.ElapsedMilliseconds < 60_000 && !environment.Cancellation.IsCancellationRequested)
+                    {
+                        nint window = WinAPI.NativeMethods.GetForegroundWindow();
+                        foreground = window != nint.Zero &&
+                            WinAPI.NativeMethods.GetWindowThreadProcessId(window, out uint foregroundPid) != 0 &&
+                            foregroundPid == environment.Process.Id;
+                        if (foreground) break;
+                        environment.Cancellation.Token.WaitHandle.WaitOne(100);
+                    }
+                    if (!foreground)
+                        throw new InvalidOperationException("WoW did not receive focus within 60 seconds.");
+                }
+                KeyBindingsReader bindingReader = root.GetRequiredService<KeyBindingsReader>();
+                if (!bindingReader.IsInitialized)
+                {
+                    Console.WriteLine("MoveTo: refreshing the addon binding queue before sending movement keys.");
+                    WowProcessInput refreshInput = root.GetRequiredService<WowProcessInput>();
+                    IAddonDataProvider refreshProvider = root.GetRequiredService<IAddonDataProvider>();
+                    Action? flushAction = null;
+                    if (backendSettings.Backend is "Hid" or "Windows")
+                    {
+                        AddonConfig addonConfig = AddonConfig.Load();
+                        string commandName = addonConfig.CommandFlush;
+                        if (addonConfig.IsDefault() || commandName.Length > 64 ||
+                            !commandName.All(char.IsAsciiLetterOrDigit))
+                            throw new InvalidOperationException("Addon slash command configuration is missing or invalid.");
+                        flushAction = () =>
+                        {
+                            bool ChatOpen() => (refreshProvider.GetInt(100) & (1 << 9)) != 0;
+                            if (ChatOpen()) throw new InvalidOperationException("Chat input was already open.");
+                            refreshInput.PressFixed(ConsoleKey.Enter, 70, environment.Cancellation.Token);
+                            Stopwatch chatWait = Stopwatch.StartNew();
+                            while (!ChatOpen() && chatWait.ElapsedMilliseconds < 2000 && !environment.Cancellation.IsCancellationRequested)
+                                environment.Cancellation.Token.WaitHandle.WaitOne(25);
+                            if (!ChatOpen()) throw new InvalidOperationException("Could not confirm that game chat opened; no command was entered.");
+                            refreshInput.SendText("/" + commandName);
+                            if (!ChatOpen()) throw new InvalidOperationException("Chat closed while entering the addon command.");
+                            refreshInput.PressFixed(ConsoleKey.Enter, 70, environment.Cancellation.Token);
+                        };
+                    }
+                    if (!AddonRefreshHelper.RefreshAddonAndWaitForReaders(screen, addonReader,
+                            refreshInput, bindingReader,
+                            environment.Cancellation.Token, AddonRefreshHelper.DefaultTimeoutMs,
+                            _ => { }, out _, out string refreshError, bindingsOnly: true, flushAction))
+                        throw new InvalidOperationException(refreshError);
+                    if (!GameTestEnvironment.TryLoadFrameConfig(out DataFrame[] frames, out string frameError))
+                        throw new InvalidOperationException(frameError);
+                    positionGate = new(screen, root.GetRequiredService<IAddonDataProvider>(), addonReader, playerReader,
+                        root.GetRequiredService<AddonBits>(), root.GetRequiredService<WorldMapAreaDB>(), frames);
+                    Stopwatch wait = Stopwatch.StartNew();
+                    string positionError = "No valid frame after binding refresh.";
+                    while (wait.ElapsedMilliseconds < PreflightTimeoutMs && !positionGate.Update(out positionError))
+                        environment.Cancellation.Token.WaitHandle.WaitOne(50);
+                    if (!string.IsNullOrEmpty(positionError))
+                        throw new InvalidOperationException(positionError);
+                }
+            }
+
             if (!TryBuildTarget(command, playerReader, out MoveTarget target, out string targetError))
             {
                 Fail(targetError);
                 return;
+            }
+
+            ConsoleKey forwardKey = ConsoleKey.UpArrow, backwardKey = ConsoleKey.DownArrow;
+            ConsoleKey turnLeftKey = ConsoleKey.LeftArrow, turnRightKey = ConsoleKey.RightArrow;
+            if (positionGate is not null)
+            {
+                PPatherService pather = root.GetRequiredService<PPatherService>();
+                NavmeshPathfinder? mesh = pather.GetQueryNavmeshForMap(playerReader.MapId);
+                if (mesh is null || !mesh.TryGetHeight(playerReader.WorldPos.X, playerReader.WorldPos.Y, out float startZ))
+                    throw new InvalidOperationException("No verified navmesh height at the current location.");
+                playerReader.WorldPosZ = startZ;
+                Vector3 destination = target.WorldPointForObservation;
+                if (command.Kind != MoveKind.World || command.C == 0)
+                {
+                    if (!mesh.TryGetHeight(destination.X, destination.Y, out float destinationZ))
+                        throw new InvalidOperationException("Destination is outside verified navigable coverage.");
+                    destination.Z = destinationZ;
+                    if (command.Kind == MoveKind.World)
+                    {
+                        target = target with
+                        {
+                            NavigationPoint = destination,
+                            WorldPointForObservation = destination,
+                            Description = $"world ({destination.X:F2},{destination.Y:F2}; mesh height {destination.Z:F2})"
+                        };
+                    }
+                }
+                var route = mesh.FindPathWithResult(playerReader.WorldPos, destination, false);
+                if (route.Path is null || route.Diagnostic is not null || route.Stats.EndGapYd > 0.5f)
+                    throw new InvalidOperationException("Read-only path preflight did not reach the requested destination.");
+                Console.WriteLine($"MoveTo path preflight: PASS start={Format(playerReader.WorldPos)} target={Format(destination)} endGap={route.Stats.EndGapYd:F2}");
+                if (dryRun) { Environment.ExitCode = 0; return; }
+                KeyBindingsReader bindings = root.GetRequiredService<KeyBindingsReader>();
+                if (!bindings.IsInitialized)
+                    throw new InvalidOperationException("Movement bindings are not initialized; refresh and verify the binding queue before sending keys.");
+                ConsoleKey ReadBinding(BindingID id)
+                {
+                    if (!bindings.Bindings.TryGetValue(id, out var binding) || binding.Modifier != ModifierKey.None || binding.Key == ConsoleKey.NoName)
+                        throw new InvalidOperationException($"Missing or modified movement binding: {id}.");
+                    return binding.Key;
+                }
+                forwardKey = ReadBinding(BindingID.MOVEFORWARD);
+                backwardKey = ReadBinding(BindingID.MOVEBACKWARD);
+                turnLeftKey = ReadBinding(BindingID.TURNLEFT);
+                turnRightKey = ReadBinding(BindingID.TURNRIGHT);
+                InputBackendSettings inputSettings = root.GetRequiredService<InputBackendSettings>();
+                Console.WriteLine($"MoveTo input: backend={inputSettings.Backend} forward={forwardKey} backward={backwardKey} left={turnLeftKey} right={turnRightKey}");
+                if (playerReader.WorldPos.WorldDistanceXYTo(destination) < 5)
+                    throw new InvalidOperationException("Use a distance of at least 5 yards for this movement test; shorter distances can satisfy the navigation arrival tolerance without moving.");
             }
 
             // GoalFactory wires ConfigurableInput, PlayerDirection, StopMoving,
@@ -98,7 +268,9 @@ internal static class Test_MoveTo
                 // No route/combat goal is started by this test. AttendedGrind keeps
                 // GoalFactory's navigation dependencies lightweight while retaining
                 // the production movement key configuration defaults.
-                Mode = Mode.AttendedGrind
+                Mode = Mode.AttendedGrind,
+                ForwardKey = forwardKey, BackwardKey = backwardKey,
+                TurnLeftKey = turnLeftKey, TurnRightKey = turnRightKey
             };
             registrations.AddScoped<ClassConfiguration>(_ => classConfig);
             navigationServices = (ServiceProvider)GoalFactory.Create(
@@ -142,14 +314,36 @@ internal static class Test_MoveTo
 
                 Stopwatch timer = Stopwatch.StartNew();
                 long nextLogMs = 0;
+                Vector3 initialPosition = playerReader.WorldPos;
+                int initialUiMapId = playerReader.UIMapId.Value;
+                long forwardSince = -1;
 
                 while (!destinationReached && !noPathFound &&
                     !environment.Cancellation.IsCancellationRequested &&
                     timer.ElapsedMilliseconds < NavigationTimeoutMs)
                 {
                     // This is the same live update order used by the bot's addon thread.
-                    screen.Update();
-                    addonReader.Update();
+                    if (positionGate is not null)
+                    {
+                        if (!positionGate.Update(out string liveError))
+                            throw new InvalidOperationException($"Movement state lost: {liveError}");
+                        if (playerReader.UIMapId.Value != initialUiMapId)
+                            throw new InvalidOperationException("Player changed maps during the movement test.");
+                        if (WinAPI.NativeMethods.GetForegroundWindow() != environment.Process.MainWindowHandle)
+                            throw new InvalidOperationException("Game window lost focus during the movement test.");
+                        if (input.IsKeyDown(forwardKey))
+                        {
+                            if (forwardSince < 0) forwardSince = timer.ElapsedMilliseconds;
+                            if (timer.ElapsedMilliseconds - forwardSince > 2000 &&
+                                playerReader.WorldPos.WorldDistanceXYTo(initialPosition) < 0.5f)
+                                throw new InvalidOperationException("Forward input produced no observed movement within 2 seconds.");
+                        }
+                    }
+                    else
+                    {
+                        screen.Update();
+                        addonReader.Update();
+                    }
 
                     // Use the production navigation tick; no movement or steering is
                     // performed by the tester itself.
@@ -172,6 +366,8 @@ internal static class Test_MoveTo
 
                 if (destinationReached)
                 {
+                    if (positionGate is not null && playerReader.WorldPos.WorldDistanceXYTo(initialPosition) < 1)
+                        throw new InvalidOperationException("Navigation reported arrival without observed movement.");
                     Console.WriteLine("MoveTo: PASS (Navigation.OnDestinationReached)");
                     Environment.ExitCode = 0;
                 }
@@ -186,7 +382,7 @@ internal static class Test_MoveTo
                 }
                 else
                 {
-                    Fail($"Navigation timeout after {NavigationTimeoutMs} ms");
+                    Fail($"Navigation timeout after {(positionGate is null ? NavigationTimeoutMs : 20_000)} ms");
                 }
             }
             finally
@@ -349,8 +545,11 @@ internal static class Test_MoveTo
         Console.WriteLine($"MoveTo: INVALID ({error})");
         Console.WriteLine("Usage:");
         Console.WriteLine("  moveto forward <distance>");
-        Console.WriteLine("  moveto world <x> <y> <z>");
+        Console.WriteLine("  moveto world <x> <y> <z>  (z=0 uses the verified terrain height)");
         Console.WriteLine("  moveto map <x> <y>");
+        Console.WriteLine("  Uses moveto-region.json and moveto-windows.json from the current directory when present.");
+        Console.WriteLine("  Add --region <file> [--dry-run] to override the region.");
+        Console.WriteLine("  Add --input-settings <file> to use a saved input backend configuration.");
     }
 
     private static void Fail(string reason) =>

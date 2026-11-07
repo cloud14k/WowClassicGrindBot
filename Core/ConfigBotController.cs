@@ -23,6 +23,7 @@ public sealed class ConfigBotController : IBotController, IDisposable
     public RouteInfo? RouteInfo => throw new NotImplementedException();
     public string SelectedClassFilename => throw new NotImplementedException();
     public Dictionary<int, string> SelectedPathFilename => throw new NotImplementedException();
+    public string SelectedStandalonePath => string.Empty;
 
     public ClassConfiguration? ClassConfig => null;
 
@@ -102,6 +103,8 @@ public sealed class ConfigBotController : IBotController, IDisposable
         ProfileLoaded?.Invoke();
         throw new NotImplementedException();
     }
+
+    public bool LoadStandalonePathProfile(string pathFilename) => false;
 
     public void OverrideClassConfig(ClassConfiguration classConfiguration)
     {

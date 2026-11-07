@@ -11,11 +11,13 @@ public sealed class AddonFrameTimeoutException : TimeoutException
     public AddonFrameTimeoutException() : base("No addon frame received for 1000ms.") { }
 }
 
-public sealed class Wait
+public sealed class Wait : IDisposable
 {
     public const int FRAME_TIMEOUT_MS = 1000;
     private readonly ManualResetEventSlim globalTime;
     private readonly CancellationToken token;
+    private readonly RecordInt? globalTimeRecord;
+    private readonly bool ownsGlobalTime;
 
     // Wait is process-wide; session cancellation belongs to the executing thread.
     [ThreadStatic] private static CancellationToken executionToken;
@@ -40,10 +42,30 @@ public sealed class Wait
         }
     }
 
-    public Wait(ManualResetEventSlim globalTime, CancellationTokenSource cts)
+    public Wait(AddonReader addonReader, CancellationTokenSource cts)
     {
-        this.globalTime = globalTime;
+        globalTime = new(false);
+        ownsGlobalTime = true;
+        RecordInt frameClock = addonReader.GlobalTime;
+        globalTimeRecord = frameClock;
+        frameClock.Changed += OnGlobalTimeChanged;
         token = cts.Token;
+    }
+
+    public Wait(ManualResetEventSlim frameUpdated, CancellationTokenSource cts)
+    {
+        globalTime = frameUpdated;
+        token = cts.Token;
+    }
+
+    private void OnGlobalTimeChanged() => globalTime.Set();
+
+    public void Dispose()
+    {
+        if (globalTimeRecord is not null)
+            globalTimeRecord.Changed -= OnGlobalTimeChanged;
+        if (ownsGlobalTime)
+            globalTime.Dispose();
     }
 
     private void CheckCancellation()

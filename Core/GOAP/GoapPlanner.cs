@@ -15,9 +15,8 @@ public static class GoapPlanner
     public static readonly bool[] EmptyGoalState = Array.Empty<bool>();
     public static readonly Stack<GoapGoal> EmptyGoal = new();
 
-    private static readonly HashSet<GoapGoal> usable = new();
-    private static readonly PriorityQueue<Node, float> leaves = new();
-    private static readonly Stack<GoapGoal> result = new();
+    private static readonly object lastUsableLock = new();
+    private static IReadOnlySet<GoapGoal> lastUsable = new HashSet<GoapGoal>();
 
     /// <summary>
     /// The goals whose <see cref="GoapGoal.CanRun"/> returned true during the
@@ -25,7 +24,14 @@ public static class GoapPlanner
     /// report why nothing was runnable without invoking CanRun a second time -
     /// some implementations (Blacklist) mutate their own dedup state.
     /// </summary>
-    public static IReadOnlySet<GoapGoal> LastUsable => usable;
+    public static IReadOnlySet<GoapGoal> LastUsable
+    {
+        get
+        {
+            lock (lastUsableLock)
+                return new HashSet<GoapGoal>(lastUsable);
+        }
+    }
 
     /**
     * Plan what sequence of actions can fulfill the goal.
@@ -39,6 +45,7 @@ public static class GoapPlanner
         bool[] goal)
     {
         Node root = new(null, 0, worldState, null);
+        HashSet<GoapGoal> usable = new();
 
         // check what actions can run using their checkProceduralPrecondition
         usable.Clear();
@@ -51,17 +58,21 @@ public static class GoapPlanner
             }
         }
 
-        // build up the tree and record the leaf nodes that provide a solution to the goal.
-        leaves.Clear();
+        // The planner may be called by multiple sessions. Keep all mutable search
+        // data local so one session cannot corrupt another session's plan.
+        lock (lastUsableLock)
+            lastUsable = new HashSet<GoapGoal>(usable);
+
+        PriorityQueue<Node, float> leaves = new();
         if (BuildGraph(root, leaves, usable, goal) == 0)
         {
-            return EmptyGoal;
+            return new Stack<GoapGoal>();
         }
 
         // get the cheapest leaf
         if (leaves.TryDequeue(out Node? node, out _))
         {
-            result.Clear();
+            Stack<GoapGoal> result = new();
             while (node != null)
             {
                 if (node.action != null)
@@ -73,7 +84,7 @@ public static class GoapPlanner
             return result;
         }
 
-        return EmptyGoal;
+        return new Stack<GoapGoal>();
     }
 
 

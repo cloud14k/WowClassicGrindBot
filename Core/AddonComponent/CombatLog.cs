@@ -18,6 +18,7 @@ public sealed class CombatLog : IReader
     private int petTargetGuid;
 
     public event Action? KillCredit;
+    public event Action<int>? TargetDeathObserved;
     public event Action? PlayerDeath;
     public event Action? TargetEvade;
 
@@ -166,7 +167,13 @@ public sealed class CombatLog : IReader
         // else's kill must retire this threat without producing our corpse.
         int targetGuid = reader.GetInt(57);
         if (bits.Target() && bits.Target_Dead() && targetGuid > 0)
+        {
             RecordDeath(targetGuid);
+            // Publish the observed dead transition before the combat-exit cleanup
+            // below can clear RecentlyDead. The GOAP listener filters this against
+            // its last target/combat snapshot before treating it as our corpse.
+            TargetDeathObserved?.Invoke(targetGuid);
+        }
 
         if (DeadGuid.Updated(reader) && DeadGuid.Value > 0)
         {

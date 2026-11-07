@@ -35,6 +35,7 @@ internal sealed class ProductionTestSession : IDisposable
     private readonly ILogger logger;
     private readonly ILoggerFactory loggerFactory;
     private readonly bool useDxgi;
+    private readonly bool foreverClient;
     private CancellationTokenSource? updateCancellation;
     private Thread? updateThread;
     private int disposed;
@@ -47,7 +48,8 @@ internal sealed class ProductionTestSession : IDisposable
         string profilePath,
         ILogger logger,
         ILoggerFactory loggerFactory,
-        bool useDxgi)
+        bool useDxgi,
+        bool foreverClient)
     {
         Environment = environment;
         Services = services;
@@ -57,6 +59,7 @@ internal sealed class ProductionTestSession : IDisposable
         this.logger = logger;
         this.loggerFactory = loggerFactory;
         this.useDxgi = useDxgi;
+        this.foreverClient = foreverClient;
 
         Screen = Root.GetRequiredService<IWowScreen>();
         AddonReader = Root.GetRequiredService<AddonReader>();
@@ -95,6 +98,8 @@ internal sealed class ProductionTestSession : IDisposable
     public CombatLog CombatLog { get; }
     public CancellationTokenSource<GoapAgent> GoalCancellation { get; }
     public GoapAgent Agent { get; }
+    public bool ForeverClient => foreverClient;
+    public ProbeObservation? VisualProbe => (Screen as IProbeCapture)?.ProbeObservation;
 
     public static bool TryCreate(
         ILogger logger,
@@ -127,18 +132,49 @@ internal sealed class ProductionTestSession : IDisposable
             KeyBindingsReader keyBindingsReader = root.GetRequiredService<KeyBindingsReader>();
             WowProcessInput flushInput = root.GetRequiredService<WowProcessInput>();
             PlayerReader playerReader = root.GetRequiredService<PlayerReader>();
+            IAddonDataProvider provider = root.GetRequiredService<IAddonDataProvider>();
+            AddonBits bits = root.GetRequiredService<AddonBits>();
+            CombatLog combatLog = root.GetRequiredService<CombatLog>();
             environment.MarkReaderGraphInitialized();
 
-            bool readersReady = AddonRefreshHelper.RefreshAddonAndWaitForReaders(
-                screen,
-                addonReader,
-                flushInput,
-                keyBindingsReader,
-                environment.Cancellation.Token,
-                AddonRefreshHelper.DefaultTimeoutMs,
-                null,
-                out AddonRefreshStats refreshStats,
-                out string keyBindingsError);
+            bool foreverClient = StartupClientVersion.IsForeverProduct(environment.Process.ClientProduct);
+            AddonRefreshStats refreshStats;
+            string keyBindingsError;
+            bool readersReady;
+            if (foreverClient)
+            {
+                AddonConfig config = AddonConfig.Load();
+                string command = config.CommandReadQueues;
+                if (config.IsDefault() || command.Length > 64 || !command.All(char.IsAsciiLetterOrDigit))
+                    throw new InvalidOperationException("Addon read-queues slash command configuration is missing or invalid.");
+
+                Action requestQueues = () =>
+                {
+                    bool ChatOpen() => (provider.GetInt(100) & (1 << 9)) != 0;
+                    if (ChatOpen()) throw new InvalidOperationException("Chat input was already open.");
+                    flushInput.SetForegroundWindow();
+                    flushInput.PressFixed(ConsoleKey.Enter, 70, environment.Cancellation.Token);
+                    Stopwatch chatWait = Stopwatch.StartNew();
+                    while (!ChatOpen() && chatWait.ElapsedMilliseconds < 2000 && !environment.Cancellation.IsCancellationRequested)
+                        environment.Cancellation.Token.WaitHandle.WaitOne(25);
+                    if (!ChatOpen()) throw new InvalidOperationException("Could not confirm that game chat opened; no command was entered.");
+                    flushInput.SendText("/" + command);
+                    flushInput.PressFixed(ConsoleKey.Enter, 70, environment.Cancellation.Token);
+                };
+
+                readersReady = AddonRefreshHelper.RequestBindingsAndWait(
+                    screen, addonReader, flushInput, keyBindingsReader,
+                    environment.Cancellation.Token, AddonRefreshHelper.DefaultTimeoutMs,
+                    requestQueues, out refreshStats, out keyBindingsError,
+                    root.GetRequiredService<ActionBarTextureReader>());
+            }
+            else
+            {
+                readersReady = AddonRefreshHelper.RefreshAddonAndWaitForReaders(
+                    screen, addonReader, flushInput, keyBindingsReader,
+                    environment.Cancellation.Token, AddonRefreshHelper.DefaultTimeoutMs,
+                    null, out refreshStats, out keyBindingsError);
+            }
 
             Console.WriteLine($"Binding {keyBindingsReader.ReceivedCount}/{keyBindingsReader.ExpectedCount}");
             Console.WriteLine($"DataReady={addonReader.DataReady.IsSet}");
@@ -169,12 +205,12 @@ internal sealed class ProductionTestSession : IDisposable
                 return false;
             }
 
-            if (!WaitForPlayerData(
-                    screen,
-                    addonReader,
-                    playerReader,
-                    environment.Cancellation.Token,
-                    out reason))
+            bool playerReady = foreverClient
+                ? WaitForForeverPlayerData(screen, provider, addonReader, playerReader, bits,
+                    combatLog, environment.Cancellation.Token, out reason)
+                : WaitForPlayerData(screen, addonReader, playerReader,
+                    environment.Cancellation.Token, out reason);
+            if (!playerReady)
             {
                 return false;
             }
@@ -227,7 +263,8 @@ internal sealed class ProductionTestSession : IDisposable
                 profilePath,
                 logger,
                 loggerFactory,
-                useDxgi);
+                useDxgi,
+                foreverClient);
 
             session.StartUpdates();
             reason = string.Empty;
@@ -259,6 +296,20 @@ internal sealed class ProductionTestSession : IDisposable
             {
                 Screen.Update();
                 AddonReader.Update();
+                if (foreverClient && Root.GetRequiredService<IAddonDataProvider>() is { } provider)
+                {
+                    // Forever withholds combat/vital readers from AddonReader. Drive only
+                    // the ordinary non-secret state needed by the production combat goals;
+                    // visual bars supply restricted health percentages through PlayerReader.
+                    PlayerReader.Update(provider);
+                    Bits.Update(provider);
+                    CombatLog.Update(provider);
+                    Root.GetRequiredService<ActionBarBits<ICurrentAction>>().Update(provider);
+                    Root.GetRequiredService<ActionBarCostReader>().Update(provider);
+                    Root.GetRequiredService<ActionBarCooldownReader>().Update(provider);
+                    Root.GetRequiredService<ActionBarCastTimeReader>().Update(provider);
+                    Root.GetRequiredService<BagReader>().Update(provider);
+                }
                 if (Screen.Enabled)
                     NpcNameFinder.Update();
 
@@ -361,6 +412,76 @@ internal sealed class ProductionTestSession : IDisposable
         error =
             $"live player data was not ready after {PreflightTimeoutMs} ms " +
             $"(DataReady={addonReader.DataReady.IsSet}, UIMapId={playerReader.UIMapId.Value})";
+        return false;
+    }
+
+    private static bool WaitForForeverPlayerData(
+        IWowScreen screen,
+        IAddonDataProvider provider,
+        AddonReader addonReader,
+        PlayerReader playerReader,
+        AddonBits bits,
+        CombatLog combatLog,
+        CancellationToken token,
+        out string error)
+    {
+        if (screen is not IProbeCapture probeCapture)
+        {
+            error = "Screen capture does not support Forever visual probes.";
+            return false;
+        }
+        if (!GameTestEnvironment.TryLoadFrameConfig(out DataFrame[] frames, out string frameError) || frames.Length < 119)
+        {
+            error = $"Forever frame configuration is unavailable ({frameError}).";
+            return false;
+        }
+        if (FrameConfig.Load().Probe is null)
+        {
+            error = "Visual bar calibration is missing. Run addon frame setup while /fhprobe bars and their edge markers are visible.";
+            return false;
+        }
+
+        Stopwatch timer = Stopwatch.StartNew();
+        int lastClock = -1;
+        screen.Enabled = true;
+        while (timer.ElapsedMilliseconds < PreflightTimeoutMs && !token.IsCancellationRequested)
+        {
+            screen.Update();
+            addonReader.Update();
+            if (addonReader.GlobalTime.Value != lastClock)
+            {
+                lastClock = addonReader.GlobalTime.Value;
+                playerReader.Update(provider);
+                bits.Update(provider);
+                combatLog.Update(provider);
+
+                if (bits.Dead())
+                {
+                    error = "The player is dead. Resurrect before starting combat.";
+                    return false;
+                }
+
+                float x = playerReader.MapX;
+                float y = playerReader.MapY;
+                ProbeObservation? observation = probeCapture.ProbeObservation;
+                if (playerReader.UIMapId.Value > 0 &&
+                    float.IsFinite(x) && x is >= 0 and <= 100 &&
+                    float.IsFinite(y) && y is >= 0 and <= 100 &&
+                    observation?.Health is not null && observation.Power is not null)
+                {
+                    error = string.Empty;
+                    return true;
+                }
+            }
+            token.WaitHandle.WaitOne(UpdateIntervalMs);
+        }
+
+        ProbeObservation? last = probeCapture.ProbeObservation;
+        string health = last?.Health is { } hp ? $"{hp * 100:F1}%" : "unknown";
+        string power = last?.Power is { } mp ? $"{mp * 100:F1}%" : "unknown";
+        error = $"Forever position/visual probe was not ready after {PreflightTimeoutMs} ms " +
+            $"(UIMapId={playerReader.UIMapId.Value}, health={health}, power={power}). " +
+            "Show the /fhprobe panel and keep its bars unobstructed.";
         return false;
     }
 

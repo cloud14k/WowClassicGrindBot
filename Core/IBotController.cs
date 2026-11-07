@@ -10,6 +10,7 @@ public interface IBotController
     bool IsBotActive { get; }
     string SelectedClassFilename { get; }
     Dictionary<int, string> SelectedPathFilename { get; }
+    string SelectedStandalonePath { get; }
     ClassConfiguration? ClassConfig { get; }
     GoapAgent? GoapAgent { get; }
     RouteInfo? RouteInfo { get; }
@@ -34,6 +35,7 @@ public interface IBotController
     bool LoadClassProfile(string classFilename);
 
     void LoadPathProfile(Dictionary<int, string> pathFilenames);
+    bool LoadStandalonePathProfile(string pathFilename);
 
     void OverrideClassConfig(ClassConfiguration classConfig);
 

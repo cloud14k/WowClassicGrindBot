@@ -16,6 +16,7 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
     private readonly WorldMapAreaDB worldMapAreaDB;
     private readonly AreaDB areaDb;
     private readonly AddonBits bits;
+    private readonly IProbeCapture? probeCapture;
 
     public PlayerReader(
         IAddonDataProvider reader,
@@ -23,7 +24,8 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
         AreaDB areaDb,
         AddonBits addonBits,
         SpellInRange spellInRange,
-        Stance stance)
+        Stance stance,
+        IProbeCapture? probeCapture = null)
     {
         this.worldMapAreaDB = mapAreaDB;
         this.areaDb = areaDb;
@@ -32,6 +34,7 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
         bits = addonBits;
         SpellInRange = spellInRange;
         Stance = stance;
+        this.probeCapture = probeCapture;
 
         // TODO: inject! value type tho
         CustomTrigger1 = new(reader.GetInt(74));
@@ -78,32 +81,70 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
     public float CorpseMapX => reader.GetFixed24(6);
     public float CorpseMapY => reader.GetFixed24(7);
 
-    public int HealthMax() => reader.GetInt(10);
-    public int HealthCurrent() => reader.GetInt(11);
-    public int HealthPercent() => (1 + HealthCurrent()) * 100 / (1 + HealthMax());
+    // On the Forever client a restricted value must never escape as the 0xFFFFFF
+    // sentinel. The normalized 0..100 pair lets existing percentage-based GOAP
+    // requirements continue to work while keeping exact health unavailable.
+    public int HealthMax() => IsRestrictedCell(10) || IsRestrictedCell(11) ? 100 : reader.GetInt(10);
+    public int HealthCurrent() => IsRestrictedCell(10) || IsRestrictedCell(11)
+        ? RestrictedPercent(reader.GetInt(11), reader.GetInt(10), probeCapture?.ProbeObservation?.Health) ?? 0
+        : reader.GetInt(11);
+    public int HealthPercent() => IsRestrictedCell(10) || IsRestrictedCell(11)
+        ? RestrictedPercent(reader.GetInt(11), reader.GetInt(10), probeCapture?.ProbeObservation?.Health) ?? 0
+        : (1 + reader.GetInt(11)) * 100 / (1 + reader.GetInt(10));
 
-    public int PTMax() => reader.GetInt(12); // Maximum amount of Power Type (dynamic)
-    public int PTCurrent() => reader.GetInt(13); // Current amount of Power Type (dynamic)
-    public int PTPercentage() => PTCurrent() * 100 / PTMax(); // Power Type (dynamic) in terms of a percentage
+    public int PTMax() => IsRestrictedCell(12) || IsRestrictedCell(13) ? 100 : reader.GetInt(12);
+    public int PTCurrent() => IsRestrictedCell(12) || IsRestrictedCell(13)
+        ? RestrictedPercent(reader.GetInt(13), reader.GetInt(12), probeCapture?.ProbeObservation?.Power) ?? 0
+        : reader.GetInt(13);
+    public int PTPercentage() => IsRestrictedCell(12) || IsRestrictedCell(13)
+        ? RestrictedPercent(reader.GetInt(13), reader.GetInt(12), probeCapture?.ProbeObservation?.Power) ?? 0
+        : reader.GetInt(12) == 0 ? 0 : Math.Clamp(reader.GetInt(13) * 100 / reader.GetInt(12), 0, 100);
 
-    public int ManaMax() => reader.GetInt(14);
-    public int ManaCurrent() => reader.GetInt(15);
-    public int ManaPercent() => (1 + ManaCurrent()) * 100 / (1 + ManaMax());
+    public int ManaMax() => IsRestrictedCell(14) || IsRestrictedCell(15) ? 100 : reader.GetInt(14);
+    public int ManaCurrent() => IsRestrictedCell(14) || IsRestrictedCell(15)
+        ? RestrictedPercent(reader.GetInt(15), reader.GetInt(14), probeCapture?.ProbeObservation?.Power) ?? 0
+        : reader.GetInt(15);
+    public int ManaPercent() => IsRestrictedCell(14) || IsRestrictedCell(15)
+        ? RestrictedPercent(reader.GetInt(15), reader.GetInt(14), probeCapture?.ProbeObservation?.Power) ?? 0
+        : (1 + reader.GetInt(15)) * 100 / (1 + reader.GetInt(14));
 
-    public int MaxRune() => reader.GetInt(14);
+    public int MaxRune() => IsRestrictedCell(14) ? 0 : reader.GetInt(14);
 
-    public int BloodRune() => reader.GetInt(15) / 100 % 10;
-    public int FrostRune() => reader.GetInt(15) / 10 % 10;
-    public int UnholyRune() => reader.GetInt(15) % 10;
+    public int BloodRune() => IsRestrictedCell(15) ? 0 : reader.GetInt(15) / 100 % 10;
+    public int FrostRune() => IsRestrictedCell(15) ? 0 : reader.GetInt(15) / 10 % 10;
+    public int UnholyRune() => IsRestrictedCell(15) ? 0 : reader.GetInt(15) % 10;
 
-    public int TargetMaxHealth() => reader.GetInt(18);
-    public int TargetHealth() => reader.GetInt(19);
-    public int TargetHealthPercent() => (1 + TargetHealth()) * 100 / (1 + TargetMaxHealth());
+    public int TargetMaxHealth() => IsRestrictedCell(18) || IsRestrictedCell(19) ? 100 : reader.GetInt(18);
+    public int TargetHealth()
+    {
+        if (!IsRestrictedCell(18) && !IsRestrictedCell(19)) return reader.GetInt(19);
+        ProbeObservation? observation = probeCapture?.ProbeObservation;
+        return observation?.TargetGuid == TargetGuid && observation.Target is { } fraction
+            ? Math.Clamp((int)MathF.Round(fraction * 100), 0, 100)
+            : 100; // Unknown target health is treated as alive, never as a confirmed kill.
+    }
+    public int TargetHealthPercent()
+    {
+        ProbeObservation? observation = probeCapture?.ProbeObservation;
+        float? targetHealth = observation?.TargetGuid == TargetGuid ? observation.Target : null;
+        if (IsRestrictedCell(18) || IsRestrictedCell(19))
+            return RestrictedPercent(reader.GetInt(19), reader.GetInt(18), targetHealth) ?? 100;
+        return (1 + reader.GetInt(19)) * 100 / (1 + reader.GetInt(18));
+    }
 
-    public int PetMaxHealth() => reader.GetInt(38);
-    public int PetHealth() => reader.GetInt(39);
-    public int PetHealthPercent() => (1 + PetHealth()) * 100 / (1 + PetMaxHealth());
-    public bool PetAlive() => PetHealth() > 0;
+    private static int? RestrictedPercent(int current, int maximum, float? visualFraction)
+    {
+        const int RestrictedValue = 16777215;
+        if ((current != RestrictedValue && maximum != RestrictedValue) || !visualFraction.HasValue)
+            return null;
+        return Math.Clamp((int)MathF.Round(visualFraction.Value * 100), 0, 100);
+    }
+
+    public int PetMaxHealth() => IsRestrictedCell(38) || IsRestrictedCell(39) ? 100 : reader.GetInt(38);
+    public int PetHealth() => IsRestrictedCell(38) || IsRestrictedCell(39) ? 100 : reader.GetInt(39);
+    public int PetHealthPercent() => IsRestrictedCell(38) || IsRestrictedCell(39)
+        ? 100 : (1 + PetHealth()) * 100 / (1 + PetMaxHealth());
+    public bool PetAlive() => IsRestrictedCell(38) || IsRestrictedCell(39) || PetHealth() > 0;
 
     public SpellInRange SpellInRange { get; }
     public bool WithInPullRange() => SpellInRange.WithinPullRange(this, Class);
@@ -135,10 +176,11 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
 
     public int MinRange() => reader.GetInt(49) % 1000;
     public int MaxRange() => reader.GetInt(49) / 1000 % 1000;
-    public bool MinRangeZero() => MinRange() == 0;
+    // A zero maximum is the addon's sentinel for an unavailable upper bound.
+    public bool MinRangeZero() => MinRange() == 0 && MaxRange() != 0;
 
     public bool IsInMeleeRange() => MinRange() == 0 && MaxRange() != 0 && MaxRange() <= 5;
-    public bool InCloseMeleeRange() => MinRange() == 0 && MaxRange() <= 2;
+    public bool InCloseMeleeRange() => MinRangeZero() && MaxRange() <= 2;
 
     public bool IsInDeadZone() => MinRange() >= 5 && SpellInRange.Target_Trade; // between 5-8 yard - hunter and warrior
 
@@ -154,7 +196,7 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
     private UI_ERROR UIError => (UI_ERROR)reader.GetInt(52);
     public UI_ERROR LastUIError { get; set; }
 
-    public int SpellBeingCast => reader.GetInt(53);
+    public int SpellBeingCast => RestrictedToZero(reader.GetInt(53));
     public bool IsCasting() => SpellBeingCast != 0;
 
     // avgEquipDurability * 100 + target combo points
@@ -179,7 +221,7 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
     public int TargetId => reader.GetInt(56);
     public int TargetGuid => reader.GetInt(57);
 
-    public int SpellBeingCastByTarget => reader.GetInt(58);
+    public int SpellBeingCastByTarget => RestrictedToZero(reader.GetInt(58));
     public bool IsTargetCasting() => SpellBeingCastByTarget != 0;
 
     // 10 * MouseOverTarget + TargetTarget
@@ -206,7 +248,7 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
     public BitVector32 CustomTrigger1;
 
     // 10000 * off * 100 + main * 100
-    public int MainHandSpeedMs() => reader.GetInt(75) % 10000 * 10;
+    public int MainHandSpeedMs() => RestrictedToZero(reader.GetInt(75)) % 10000 * 10;
     public int OffHandSpeed => reader.GetInt(75) / 10000 * 10;
 
     public int RemainCastMs => reader.GetInt(76);
@@ -218,9 +260,10 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
     public int MouseOverId => reader.GetInt(86);
     public int MouseOverGuid => reader.GetInt(87);
 
-    public int FocusHealthMax() => reader.GetInt(89);
-    public int FocusHealthCurrent() => reader.GetInt(90);
-    public int FocusHealthPercent() => (1 + FocusHealthCurrent()) * 100 / (1 + FocusHealthMax());
+    public int FocusHealthMax() => IsRestrictedCell(89) || IsRestrictedCell(90) ? 100 : reader.GetInt(89);
+    public int FocusHealthCurrent() => IsRestrictedCell(89) || IsRestrictedCell(90) ? 100 : reader.GetInt(90);
+    public int FocusHealthPercent() => IsRestrictedCell(89) || IsRestrictedCell(90)
+        ? 100 : (1 + FocusHealthCurrent()) * 100 / (1 + FocusHealthMax());
 
     public int LastCastGCD { get; private set; }
     public void ResetLastCastGCD()
@@ -255,7 +298,7 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
     public int FocusGuid => reader.GetInt(77);
     public int FocusTargetGuid => reader.GetInt(78);
 
-    public int RangedSpeedMs() => reader.GetInt(88) * 10;
+    public int RangedSpeedMs() => RestrictedToZero(reader.GetInt(88)) * 10;
 
     public int SoftInteract_Guid => reader.GetInt(101);
 
@@ -273,7 +316,8 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
 
     public GuidType SoftInteract_Type => (GuidType)reader.GetInt(103);
 
-    public void Update(IAddonDataProvider reader)
+    /// <summary>Refresh only map identity and its coordinate transform.</summary>
+    public void UpdatePositionIdentity(IAddonDataProvider reader)
     {
         if (UIMapId.Updated(reader) && UIMapId.Value != 0 &&
             worldMapAreaDB.TryGet(UIMapId.Value, out WorldMapArea wma))
@@ -286,6 +330,11 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
 
             areaDb.Update(wma.AreaID);
         }
+    }
+
+    public void Update(IAddonDataProvider reader)
+    {
+        UpdatePositionIdentity(reader);
 
         CustomTrigger1 = new(reader.GetInt(74));
 
@@ -341,6 +390,9 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
 
     public bool IsMeleeSwinging(int extraMarginMs)
     {
+        if (reader.GetInt(75) == RestrictedValue)
+            return false;
+
         // Only relevant when in melee range
         if (!IsInMeleeRange())
             return false;
@@ -354,4 +406,12 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
 
         return elapsed < maxExpectedElapsed;
     }
+
+    private const int RestrictedValue = 16777215;
+
+    private bool IsRestrictedCell(int index) =>
+        reader.Data.Length > index && reader.GetInt(index) == RestrictedValue &&
+        reader.Data.Length > 46 && reader.GetInt(46) % 100 == 20;
+
+    private static int RestrictedToZero(int value) => value == RestrictedValue ? 0 : value;
 }

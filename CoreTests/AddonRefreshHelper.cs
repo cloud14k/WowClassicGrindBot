@@ -25,6 +25,103 @@ internal static class AddonRefreshHelper
     // flush would clear the batch that may already be in flight.
     private const int MaxRefreshAttempts = 1;
 
+    /// <summary>
+    /// Requests only the current binding queue. Unlike a full CUSTOM_FLUSH,
+    /// this does not reset player/spell/texture readers and is safe for partial
+    /// Forever frames where DataReady is intentionally withheld.
+    /// </summary>
+    public static bool RequestBindingsAndWait(
+        IWowScreen screen,
+        AddonReader addonReader,
+        WowProcessInput input,
+        KeyBindingsReader keyBindingsReader,
+        CancellationToken token,
+        int timeoutMs,
+        Action requestAction,
+        out AddonRefreshStats stats,
+        out string error,
+        ActionBarTextureReader? textureReader = null)
+    {
+        screen.Enabled = true;
+        Stopwatch timer = Stopwatch.StartNew();
+        int updateCount = 0;
+        if (keyBindingsReader.IsInitialized &&
+            (textureReader is null || textureReader.IsInitialized))
+        {
+            Console.WriteLine("Binding queue already complete; skipping request");
+            stats = CreateStats(timer, updateCount, addonReader);
+            error = string.Empty;
+            return true;
+        }
+
+        keyBindingsReader.Reset();
+        textureReader?.Reset();
+        if (!TryEstablishGlobalTimeBaseline(
+                screen, addonReader, token, BaselineTimeoutMs,
+                ref updateCount, null, out string baselineError))
+        {
+            stats = CreateStats(timer, updateCount, addonReader);
+            error = $"BINDING REQUEST FAIL: Could not establish GlobalTime baseline ({baselineError})";
+            return false;
+        }
+
+        Console.WriteLine($"Binding request baseline GlobalTime={addonReader.GlobalTime.Value}");
+        input.SetForegroundWindow();
+        Exception? requestException = null;
+        Thread requestThread = new(() =>
+        {
+            try { requestAction(); }
+            catch (Exception ex) { requestException = ex; }
+        })
+        {
+            IsBackground = true,
+            Name = "CoreTests.AddonRefresh.BindingsOnly"
+        };
+        requestThread.Start();
+
+        try
+        {
+            while (timer.ElapsedMilliseconds < timeoutMs && !token.IsCancellationRequested)
+            {
+                screen.Update();
+                addonReader.Update();
+                updateCount++;
+                if (keyBindingsReader.IsInitialized &&
+                    (textureReader is null || textureReader.IsInitialized))
+                {
+                    Console.WriteLine(textureReader is null
+                        ? $"Binding queue ready: {keyBindingsReader.ReceivedCount}/{keyBindingsReader.ExpectedCount}; full DataReady is unchanged"
+                        : $"Read-only queues ready: bindings {keyBindingsReader.ReceivedCount}/{keyBindingsReader.ExpectedCount}, textures {textureReader.ReceivedCount}/{textureReader.ExpectedCount}; full DataReady is unchanged");
+                    stats = CreateStats(timer, updateCount, addonReader);
+                    error = string.Empty;
+                    return true;
+                }
+
+                if (requestException is not null)
+                {
+                    error = $"Could not request the binding queue: {requestException.Message}";
+                    stats = CreateStats(timer, updateCount, addonReader);
+                    return false;
+                }
+
+                token.WaitHandle.WaitOne(UpdateIntervalMs);
+            }
+        }
+        finally
+        {
+            requestThread.Join(2000);
+        }
+
+        stats = CreateStats(timer, updateCount, addonReader);
+        error =
+            $"Binding queue was not ready after {timeoutMs} ms " +
+            $"(DataReady={addonReader.DataReady.IsSet}, ExpectedCount={keyBindingsReader.ExpectedCount}, " +
+            $"ReceivedCount={keyBindingsReader.ReceivedCount}, BindingRaw={stats.BindingQueueRaw}, " +
+            $"TextureExpectedCount={textureReader?.ExpectedCount ?? -1}, " +
+            $"TextureReceivedCount={textureReader?.ReceivedCount ?? 0}, GlobalTime={stats.GlobalTime}).";
+        return false;
+    }
+
     public static bool RefreshAddonAndWaitForReaders(
         IWowScreen screen,
         AddonReader addonReader,
@@ -34,7 +131,9 @@ internal static class AddonRefreshHelper
         int timeoutMs,
         Action<int> onUpdate,
         out AddonRefreshStats stats,
-        out string error)
+        out string error,
+        bool bindingsOnly = false,
+        Action? flushAction = null)
     {
         screen.Enabled = true;
         Stopwatch timer = Stopwatch.StartNew();
@@ -43,7 +142,7 @@ internal static class AddonRefreshHelper
         int lastReceivedCount = -1;
         int lastBindingRaw = int.MinValue;
 
-        if (IsReady(addonReader, keyBindingsReader))
+        if (bindingsOnly ? keyBindingsReader.IsInitialized : IsReady(addonReader, keyBindingsReader))
         {
             Console.WriteLine("Refresh already complete; skipping CUSTOM_FLUSH");
             stats = CreateStats(timer, updateCount, addonReader);
@@ -77,7 +176,7 @@ internal static class AddonRefreshHelper
             Console.WriteLine("Refresh start");
             // BeginRefresh resets the reader graph and DataReady. The
             // following Shift+PageDown invokes the official CUSTOM_FLUSH.
-            Thread flushThread = StartRefreshTransaction(addonReader, flushInput);
+            Thread flushThread = StartRefreshTransaction(addonReader, flushInput, flushAction);
             Console.WriteLine("Flush requested");
 
             bool flushAcknowledgedLogged = false;
@@ -146,9 +245,11 @@ internal static class AddonRefreshHelper
                         Console.WriteLine("Texture ready");
                     }
 
-                    if (IsReady(addonReader, keyBindingsReader))
+                    if (bindingsOnly
+                        ? flushAcknowledgedLogged && keyBindingsReader.IsInitialized
+                        : IsReady(addonReader, keyBindingsReader))
                     {
-                        Console.WriteLine("DataReady=true");
+                        Console.WriteLine(bindingsOnly ? "Binding queue ready; full DataReady is unchanged" : "DataReady=true");
                         Console.WriteLine("Refresh complete");
                         stats = CreateStats(timer, updateCount, addonReader);
                         error = string.Empty;
@@ -222,7 +323,8 @@ internal static class AddonRefreshHelper
 
     private static Thread StartRefreshTransaction(
         AddonReader addonReader,
-        WowProcessInput flushInput)
+        WowProcessInput flushInput,
+        Action? flushAction)
     {
         // PostMessage input is delivered to the WoW window, but protected
         // bindings can still be ignored while another window owns focus.
@@ -230,8 +332,11 @@ internal static class AddonRefreshHelper
         // delivery deterministic for this live diagnostic.
         flushInput.SetForegroundWindow();
         addonReader.BeginRefresh();
-        Thread flushThread = new(
-            flushInput.PressFlushKey)
+        Thread flushThread = new(() =>
+        {
+            try { (flushAction ?? flushInput.PressFlushKey)(); }
+            catch (Exception ex) { Console.WriteLine($"Flush input failed: {ex.Message}"); }
+        })
         {
             IsBackground = true,
             Name = "CoreTests.AddonRefresh.Flush"

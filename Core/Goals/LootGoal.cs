@@ -272,12 +272,25 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
         npcNameTargeting.WaitForUpdate();
 
         ReadOnlySpan<CursorType> types = [CursorType.Loot, CursorType.Vendor];
-        if (!npcNameTargeting.FindBy(types, token))
+        if (!npcNameTargeting.FindBy(types, token, rightClick: true))
         {
+            logger.LogWarning("Loot corpse scan found no lootable nameplate. TrackedCorpses={Count}",
+                corpseLocations.Count);
             return false;
         }
 
         Log("Nearest Corpse clicked...");
+
+        // A direct right-click can quick-loot without ever selecting the corpse
+        // as the target, so observe the loot transaction before requiring a target.
+        int maxTimeLootWindowOpenMs =
+            Math.Max(playerReader.DoubleNetworkLatency, Loot.LOOTFRAME_OPEN_TIME_MS);
+        if (wait.Until(maxTimeLootWindowOpenMs, LootWindowOpen) >= 0)
+        {
+            Log("Loot transaction observed after clicking corpse nameplate.");
+            return true;
+        }
+
         float elapsedMs = wait.Until(playerReader.DoubleNetworkLatency, bits.Target);
         LogFoundNpcNameCount(logger, npcNameTargeting.NpcCount, elapsedMs);
 
@@ -285,7 +298,40 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
 
         CheckForCanGather();
 
-        return (bits.Target() && playerReader.MinRangeZero()) || MoveToTargetAndReached();
+        bool reachedCorpse = (bits.Target() && playerReader.MinRangeZero()) || MoveToTargetAndReached();
+        if (!reachedCorpse)
+            return false;
+
+        // With soft-interact disabled, the branch above only restores the dead
+        // unit as target. It must still send Interact Target once in melee range;
+        // otherwise LootKeyboard reports success without ever opening/autolooting
+        // the corpse, and LootGoal never falls back to mouse interaction.
+        bool lootAlreadyStarted = bits.LootFrameShown() ||
+            playerReader.LootWindowCount.Value > 0 ||
+            bagHashBeforeLoot != bagReader.HashNewOrStackGain ||
+            moneyBeforeLoot != playerReader.Money.Value;
+        if (!lootAlreadyStarted)
+        {
+            input.PressInteract();
+            wait.Update();
+        }
+
+        // Reaching a corpse only proves that the target was found. Interact can
+        // be ignored by the client (for example, if the corpse is just outside
+        // its interaction radius), so let TryLoot fall through to cursor loot
+        // unless the addon reports a loot window, items/money, or its completed
+        // open/close transition.
+        bool transactionObserved = wait.Until(maxTimeLootWindowOpenMs,
+            LootWindowOpen,
+            TryPressSafeApproachOnCooldown) >= 0;
+        if (!transactionObserved)
+        {
+            logger.LogWarning(
+                "Corpse nameplate clicked but no loot transaction observed. Target={HasTarget} LootStatus={LootStatus} LootCount={LootCount}",
+                bits.Target(), playerReader.LootEvent.Value, playerReader.LootWindowCount.Value);
+        }
+
+        return transactionObserved;
     }
 
     private CorpseEvent? GetClosestCorpse()

@@ -33,11 +33,11 @@ public sealed record ForeverNavmeshBakeProfile(
         ArgumentException.ThrowIfNullOrWhiteSpace(continent);
         ArgumentException.ThrowIfNullOrWhiteSpace(clientProduct);
         ArgumentNullException.ThrowIfNull(options);
-        if (!string.Equals(clientProduct, StartupClientVersion.ForeverProductId, StringComparison.OrdinalIgnoreCase) ||
+        if (!StartupClientVersion.IsForeverProduct(clientProduct) ||
             clientBuild <= 0)
         {
             throw new InvalidOperationException(
-                $"Forever navmesh data requires Product '{StartupClientVersion.ForeverProductId}' and a positive verified Build; received '{clientProduct}' Build {clientBuild}.");
+                $"Forever navmesh data requires a recognized Forever product and a positive verified Build; received '{clientProduct}' Build {clientBuild}.");
         }
 
         if (!float.IsFinite(options.AgentRadius) || options.AgentRadius < 0 ||

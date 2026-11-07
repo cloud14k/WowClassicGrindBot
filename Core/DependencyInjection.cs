@@ -405,7 +405,9 @@ public static class DependencyInjection
         s.TryAddSingleton<Core.Decision.AIServiceStatus>();
         s.TryAddSingleton<InputBackendSettings>();
         s.AddSingleton<ManualResetEventSlim>(x => new(false));
-        s.AddSingleton<Wait>();
+        s.AddSingleton<Wait>(x => new Wait(
+            x.GetRequiredService<AddonReader>(),
+            x.GetRequiredService<CancellationTokenSource>()));
 
         s.AddSingleton<StartupClientVersion>(x =>
         {
@@ -422,6 +424,8 @@ public static class DependencyInjection
         });
 
         s.AddSingleton<IWowScreen>(x => CreateWowScreen(x.GetRequiredService<IServiceProvider>(), log));
+        s.TryAddSingleton<IProbeCapture>(x =>
+            x.GetRequiredService<IWowScreen>() as IProbeCapture ?? NullProbeCapture.Instance);
         s.AddSingleton<IScreenImageProvider>(x => x.GetRequiredService<IWowScreen>());
         s.AddSingleton<IMinimapImageProvider>(x => x.GetRequiredService<IWowScreen>());
 

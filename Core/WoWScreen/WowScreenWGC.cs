@@ -45,8 +45,11 @@ namespace Core;
 /// Supports capturing WoW window even when it's behind other windows.
 /// Requires Windows 10 version 2004 (build 19041) or later for borderless capture.
 /// </summary>
-public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuTextureProvider
+public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuTextureProvider, IProbeCapture
 {
+    private readonly ProbeCapture probeCapture = new();
+    public ProbeObservation? ProbeObservation => probeCapture.Observation;
+    public void ConfigureProbe(ProbeLayout? layout) => probeCapture.Configure(layout);
     private static readonly Bgra32 addonLastColor = new(30, 132, 129, 255);
 
     private readonly ILogger<WowScreenWGC> logger;
@@ -401,6 +404,8 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
 
     public void InitFrames(DataFrame[] frames)
     {
+        try { probeCapture.Configure(FrameConfig.Exists() ? FrameConfig.Load().Probe : null); }
+        catch { probeCapture.Configure(null); }
         this.frames = frames;
         Data = new int[frames.Length];
         loggedInvalidAddonSentinels = false;
@@ -466,7 +471,7 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
                 if (frames.Length > 2)
                     UpdateAddonImage(fullFrame, rowPitch, frameSize);
 
-                if (Enabled)
+                if (Enabled || probeCapture.Enabled)
                     UpdateScreenImage(fullFrame, rowPitch, frameSize);
 
                 if (MinimapEnabled)
@@ -618,6 +623,8 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
 
         Span<byte> dest = MemoryMarshal.Cast<Bgra32, byte>(memory.Span);
         ScreenCaptureHelper.CopyRegion(fullFrame, rowPitch, clientOffset.X, clientOffset.Y, dest, copyWidth, copyHeight);
+        if (copyWidth == screenRect.Width && copyHeight == screenRect.Height)
+            probeCapture.Update(ScreenImage, frames);
 
 #if SAVE_SCREEN_IMAGE
         ScreenImage.SaveAsJpeg("screen_wgc.jpg");

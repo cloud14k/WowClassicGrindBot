@@ -39,19 +39,21 @@ public sealed class ForeverGeometryTile
     [JsonPropertyName("liquid_triangles")] public required int[] LiquidTriangles { get; init; }
     [JsonPropertyName("liquid_areas")] public required int[] LiquidAreas { get; init; }
 
-    public TileGeometry ToTileGeometry()
+    public TileGeometry ToTileGeometry(bool includeCollision = true)
     {
         int terrainIndexCount = TerrainTriangles.Length;
-        float[] groundVerts = new float[TerrainVerticesRc.Length + CollisionVerticesRc.Length];
+        float[] collisionVertices = includeCollision ? CollisionVerticesRc : [];
+        int[] collisionTriangles = includeCollision ? CollisionTriangles : [];
+        float[] groundVerts = new float[TerrainVerticesRc.Length + collisionVertices.Length];
         Array.Copy(TerrainVerticesRc, 0, groundVerts, 0, TerrainVerticesRc.Length);
-        Array.Copy(CollisionVerticesRc, 0, groundVerts, TerrainVerticesRc.Length, CollisionVerticesRc.Length);
+        Array.Copy(collisionVertices, 0, groundVerts, TerrainVerticesRc.Length, collisionVertices.Length);
 
-        int[] groundTris = new int[terrainIndexCount + CollisionTriangles.Length];
+        int[] groundTris = new int[terrainIndexCount + collisionTriangles.Length];
         Array.Copy(TerrainTriangles, 0, groundTris, 0, terrainIndexCount);
         int collisionVertexOffset = TerrainVerticesRc.Length / 3;
-        for (int i = 0; i < CollisionTriangles.Length; i++)
+        for (int i = 0; i < collisionTriangles.Length; i++)
         {
-            groundTris[terrainIndexCount + i] = CollisionTriangles[i] + collisionVertexOffset;
+            groundTris[terrainIndexCount + i] = collisionTriangles[i] + collisionVertexOffset;
         }
 
         return new TileGeometry

@@ -67,6 +67,9 @@ internal static class P45Regression
         string dotRecastVersion = typeof(NavmeshPathfinder).Assembly.GetName().Version?.ToString() ?? "0";
         NavmeshBakeOptions defaults = new();
         ForeverNavmeshBakeProfile profileA = ForeverNavmeshBakeProfile.Create("Azeroth", "wow_cn_beta", 70094, defaults);
+        ForeverNavmeshBakeProfile liveProfile = ForeverNavmeshBakeProfile.Create("Azeroth", "wowf", 70094, defaults);
+        if (liveProfile.DataSetIdentity != "wowf-70094" || liveProfile.SettingsHash == profileA.SettingsHash)
+            throw new InvalidOperationException("The live Forever product must have its own navmesh cache identity.");
         ForeverNavmeshBakeProfile profileB = ForeverNavmeshBakeProfile.Create("Azeroth", "wow_cn_beta", 70094, new NavmeshBakeOptions());
         CultureInfo previousCulture = CultureInfo.CurrentCulture;
         string frenchCultureHash;

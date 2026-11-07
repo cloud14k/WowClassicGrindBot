@@ -395,10 +395,29 @@ DataToColor.sessionKillCount = 0
 function DataToColor:RegisterSlashCommands()
     DataToColor:RegisterChatCommand('tw14k', 'StartSetup')
     DataToColor:RegisterChatCommand('tw14kcpu', 'GetCPUImpact')
-    DataToColor:RegisterChatCommand('tw14kflush', 'FushState')
+    DataToColor:RegisterChatCommand('tw14kflush', 'SafeFlushState')
     DataToColor:RegisterChatCommand('tw14kbindings', 'SetDefaultBindings')
+    DataToColor:RegisterChatCommand('tw14kreadbindings', 'ResendBindingQueue')
+    DataToColor:RegisterChatCommand('tw14kreadqueues', function()
+        DataToColor:ResendBindingQueue()
+        DataToColor:ResendActionBarTextureQueue()
+    end)
     DataToColor:RegisterChatCommand('tw14kactions', 'SetupBotBindings')
     DataToColor:RegisterChatCommand('tw14kcache', 'ToggleBitCache')
+    DataToColor:RegisterChatCommand('tw14kkilldiag', function()
+        local d = DataToColor.KillEventDiag or {}
+        DataToColor:Print(string.format(
+            "KillDiag v7 targetEvent=%s targetDeaths=%d targetCredited=%d targetIgnored=%d lastTarget=%s world=%d native=%d path=%s registered=%s regError=%s api=%s cbArgs=%d handler=%d npc=%d playerHit=%d petHit=%d deaths=%d credited=%d uncredited=%d lastNpc=%s guid=%s lastDeath=%s eligible=%s",
+            tostring(d.targetDiedRegistered or false), d.targetDeaths or 0,
+            d.targetDeathsCredited or 0, d.targetDeathsIgnored or 0,
+            tostring(d.lastTargetDeathGUID or "none"),
+            d.worldEvents or 0, d.nativeEvents or 0, tostring(d.listenerPath or "none"), tostring(d.listenerRegistered or false), string.sub(tostring(d.listenerError or "none"), 1, 55), tostring(d.apiStatus or "none"), d.callbackArgs or 0, d.combatLogEvents or 0,
+            d.npcEvents or 0, d.playerNpcHits or 0,
+            d.petNpcHits or 0, d.npcDeaths or 0, d.creditedDeaths or 0,
+            d.uncreditedDeaths or 0, tostring(d.lastNpcSubEvent or "none"),
+            tostring(d.lastNpcGUID or "none"),
+            tostring(d.lastDeathSubEvent or "none"), tostring(d.lastDeathEligible or false)))
+    end)
 end
 
 function DataToColor:ToggleBitCache()
@@ -409,8 +428,14 @@ function DataToColor:ToggleBitCache()
     end
 end
 
-function DataToColor:StartSetup()
-    if not SETUP_SEQUENCE then
+function DataToColor:StartSetup(mode)
+    if mode == "on" then
+        SETUP_SEQUENCE = true
+        DataToColor:Print("Config mode")
+    elseif mode == "off" then
+        SETUP_SEQUENCE = false
+        DataToColor:Print("Normal mode")
+    elseif not SETUP_SEQUENCE then
         SETUP_SEQUENCE = true
         DataToColor:Print("Config mode")
     else
@@ -627,6 +652,26 @@ function DataToColor:FushState()
     DataToColor:Print('Flush State')
 end
 
+-- A failed refresh can leave queues half rebuilt. Keep the frame invalid and
+-- report the error instead of allowing a slash-command exception to propagate.
+function DataToColor:SafeFlushState()
+    DataToColor.FlushFailed = true
+    local ok, err = xpcall(function() DataToColor:FushState() end, function(message)
+        local converted, text = pcall(tostring, message)
+        if not converted or (issecretvalue and issecretvalue(text)) then
+            return "error details unavailable"
+        end
+        return text
+    end)
+    if ok then
+        DataToColor.FlushFailed = false
+        DataToColor.LastFlushError = nil
+    else
+        DataToColor.LastFlushError = err
+        DataToColor:Print("Flush failed: " .. err)
+    end
+end
+
 function DataToColor:ConsumeChanges()
     if DataToColor.targetChanged then
         DataToColor.targetChanged = false
@@ -763,37 +808,88 @@ function DataToColor:PopulateSpellBookInfo()
     end
 
     --------------------------------------------------------------------
-    -- Classic-era clients: no GetNumSpellTabs
+    -- Modern clients moved spellbook enumeration into C_SpellBook. Keep
+    -- legacy tuple support, but normalize the modern info structures here so
+    -- icon-to-spell-ID mapping (used by range checks and frame queues) works.
     --------------------------------------------------------------------
-    if not GetNumSpellTabs then
+    local spellBookApi = C_SpellBook
+    local getNumTabs = (spellBookApi and spellBookApi.GetNumSpellBookSkillLines) or
+        GetNumSpellTabs
+    local spellBank = Enum and Enum.SpellBookSpellBank and
+        Enum.SpellBookSpellBank.Player or bookType
+    local getSpellName = (spellBookApi and spellBookApi.GetSpellBookItemName) or
+        GetSpellBookItemName
+    local getSpellTexture = (spellBookApi and spellBookApi.GetSpellBookItemTexture) or
+        GetSpellBookItemTexture
+    local spellItemType = Enum and Enum.SpellBookItemType and
+        Enum.SpellBookItemType.Spell
+
+    if not getNumTabs and (getSpellName or GetSpellName) then
+        -- Old vanilla spellbook layout.
         local i = 1
         while true do
             local name, rank, id
 
-            if GetSpellBookItemName then
-                name, rank, id = GetSpellBookItemName(i, bookType)
+            if getSpellName then
+                name, rank, id = getSpellName(i, spellBank)
             elseif GetSpellName then
                 name, rank = GetSpellName(i, bookType)
             end
 
             if not name then break end
             id = id or (GetSpellID and GetSpellID(i, bookType))
-            local texture = GetSpellBookItemTexture and GetSpellBookItemTexture(i, bookType)
+            local texture = getSpellTexture and getSpellTexture(i, spellBank)
+            if not texture and id and C_Spell and C_Spell.GetSpellTexture then
+                texture = C_Spell.GetSpellTexture(id)
+            end
             RecordSpell(id, name, texture)
             i = i + 1
         end
 
-    --------------------------------------------------------------------
-    -- Cataclysm and later: tab-based spellbook
-    --------------------------------------------------------------------
-    else
-        for tab = 1, GetNumSpellTabs() do
-            local offset, numSlots = select(3, GetSpellTabInfo(tab))
+    elseif getNumTabs then
+        for tab = 1, getNumTabs() do
+            local offset, numSlots
+            if spellBookApi and spellBookApi.GetSpellBookSkillLineInfo then
+                local skillLine = spellBookApi.GetSpellBookSkillLineInfo(tab)
+                offset = skillLine and skillLine.itemIndexOffset
+                numSlots = skillLine and skillLine.numSpellBookItems
+            elseif GetSpellTabInfo then
+                offset, numSlots = select(3, GetSpellTabInfo(tab))
+            end
+
+            offset = tonumber(offset) or 0
+            numSlots = tonumber(numSlots) or 0
             for i = offset + 1, offset + numSlots do
-                local slotType, id = GetSpellBookItemInfo(i, bookType)
-                if slotType == "SPELL" and id and (not IsSpellKnown or IsSpellKnown(id)) then
-                    local name = GetSpellBookItemName(i, bookType)
-                    local texture = GetSpellBookItemTexture(i, bookType)
+                local slotType, id, itemInfo
+                if spellBookApi and spellBookApi.GetSpellBookItemInfo then
+                    itemInfo = spellBookApi.GetSpellBookItemInfo(i, spellBank)
+                    if itemInfo then
+                        slotType = itemInfo.itemType
+                        id = itemInfo.spellID
+                    end
+                elseif GetSpellBookItemInfo then
+                    slotType, id, itemInfo = GetSpellBookItemInfo(i, spellBank)
+                end
+                if type(slotType) == "table" then
+                    itemInfo = slotType
+                    slotType = itemInfo.itemType
+                    id = itemInfo.spellID
+                end
+
+                local isSpell = slotType == "SPELL" or
+                    (spellItemType ~= nil and slotType == spellItemType)
+                local isKnown = true
+                if id and IsSpellKnown then
+                    isKnown = IsSpellKnown(id)
+                elseif id and spellBookApi and spellBookApi.IsSpellKnown then
+                    isKnown = spellBookApi.IsSpellKnown(id)
+                end
+                if isSpell and id and isKnown then
+                    local name = getSpellName and getSpellName(i, spellBank)
+                    local texture = getSpellTexture and getSpellTexture(i, spellBank)
+                    if not texture and C_Spell and C_Spell.GetSpellTexture then
+                        texture = C_Spell.GetSpellTexture(id)
+                    end
                     RecordSpell(id, name, texture)
                 end
             end
@@ -951,7 +1047,18 @@ function DataToColor:CreateFrames()
 
     local function Pixel(func, value, slot)
         if issecretvalue and issecretvalue(value) then
-            error("Restricted game data in pixel " .. slot)
+            -- Forever's vital values can be unavailable. Publish an explicit
+            -- sentinel for these raw integer cells; consumers must not use the
+            -- frame for decisions until the missing values are supported.
+            if DataToColor.ClientVersion == 20 and func == int and
+                (slot == 10 or slot == 11 or slot == 12 or slot == 13 or
+                 slot == 14 or slot == 15 or slot == 18 or slot == 19 or
+                 slot == 38 or slot == 39 or slot == 53 or slot == 58 or
+                 slot == 89 or slot == 90) then
+                value = 16777215
+            else
+                error("Restricted game data in pixel " .. slot)
+            end
         end
         if valueCache[slot] ~= value then
             valueCache[slot] = value
@@ -992,12 +1099,26 @@ function DataToColor:CreateFrames()
     local unitsTargetCache = 0
     local unitsTargetTick = -999
 
+    -- Preserve the latest readable running speed for periods when it is restricted.
+    -- Zero means no usable sample has been observed since the addon loaded.
+    local lastReadableRunSpeed = 0
     local function updateFrames()
         if not SETUP_SEQUENCE then
             -- Commit the validity marker only after the entire update succeeds.
             -- An API error or secret value must not leave partial data looking valid.
             Pixel(int, 0, 0)
             Pixel(int, 0, NUMBER_OF_FRAMES - 1)
+
+            if DataToColor.FlushFailed then
+                error("Flush failed: " .. (DataToColor.LastFlushError or "refresh incomplete"))
+            end
+
+            -- Sample before other cells: a restricted health value can abort this frame.
+            local _, runSpeed = GetUnitSpeed(DataToColor.C.unitPlayer)
+            if not (issecretvalue and issecretvalue(runSpeed)) and
+                type(runSpeed) == "number" and runSpeed > 0 then
+                lastReadableRunSpeed = runSpeed
+            end
 
             if globalTick >= initPhase then
             -- Ensure globalTime is past the C# FullReset threshold (Value <= 3)
@@ -1459,7 +1580,11 @@ function DataToColor:CreateFrames()
                 end
             end
 
-            Pixel(int, DataToColor:Bits3Cached(), 100)
+            local bits3 = DataToColor:Bits3Cached()
+            if DataToColor.ClientVersion == 20 and DataToColor.AuraDataRestricted then
+                bits3 = bits3 + 524288 -- bit 19: aura state is incomplete
+            end
+            Pixel(int, bits3, 100)
 
             -- Falls back to a live read when the cached guid is nil. The cache is only
             -- ever filled by PLAYER_SOFT_INTERACT_CHANGED, while the bit the bot gates
@@ -1507,8 +1632,7 @@ function DataToColor:CreateFrames()
             -- Enemy summons (totems, pets summoned by hostile NPCs)
             Pixel(int, DataToColor.EnemySummonQueue:shift(globalTick) or 0, 110)
 
-            local _, playerRunSpeed = GetUnitSpeed(DataToColor.C.unitPlayer)
-            Pixel(fixed20, playerRunSpeed or 0, 111)
+            Pixel(fixed20, lastReadableRunSpeed, 111)
 
             UpdateGlobalTime()
             -- NUMBER_OF_FRAMES - 1 reserved for validation
@@ -1581,7 +1705,43 @@ function DataToColor:CreateFrames()
         updateCount[frame] = 0
     end
 
-    backgroundframe:SetScript("OnUpdate", updateFrames)
+    -- Diagnose failed Forever frames without treating a partial frame as valid.
+    -- Do not print every frame: one unique error is enough for the user to report.
+    local lastFrameError
+    if DataToColor.ClientVersion == 20 then
+        backgroundframe:SetScript("OnUpdate", function()
+            local ok, err = xpcall(updateFrames, function(message)
+                local converted, text = pcall(tostring, message)
+                if converted and issecretvalue and issecretvalue(text) then
+                    return "restricted error details"
+                end
+                return converted and text or "unprintable frame error"
+            end)
+            if not ok then
+                if err ~= lastFrameError then
+                    lastFrameError = err
+                    DataToColor:Print("Frame error: " .. err .. " (use /tw14kerror)")
+                end
+                -- The normal sentinel stays invalid. Publish only the error
+                -- text in the unused invalid frame so the setup diagnostic can
+                -- report the cause without interpreting it as game state.
+                local length = math.min(#err, 300)
+                Pixel(int, 13739520 + length, 1) -- 0xD1A600 + length
+                for offset = 1, length, 3 do
+                    local a, b, c = string.byte(err, offset, offset + 2)
+                    local encoded = (a or 0) * 65536 + (b or 0) * 256 + (c or 0)
+                    Pixel(int, encoded, 2 + math.floor((offset - 1) / 3))
+                end
+            else
+                lastFrameError = nil
+            end
+        end)
+        DataToColor:RegisterChatCommand('tw14kerror', function()
+            DataToColor:Print(lastFrameError and ("Frame error: " .. lastFrameError) or "No current frame error")
+        end)
+    else
+        backgroundframe:SetScript("OnUpdate", updateFrames)
+    end
 
     -- Queue flushes rebuild their batches while the frame cache survives.
     -- Expose a narrow invalidation hook so queue headers are emitted again.
