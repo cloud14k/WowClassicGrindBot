@@ -174,15 +174,7 @@ public sealed partial class NpcNameFinder
             out int determineCount,
             out int moveEmptyLength);
 
-        logger.LogInformation(
-            "[NpcNameFinder] lineSegments.Count={LineSegmentsCount} | " +
-            "DetermineNpcs.count={DetermineCount} | " +
-            "MoveEmptyToEnd.length={MoveEmptyLength} | " +
-            "Npcs.Count={NpcCount}",
-            lineSegments.Length,
-            determineCount,
-            moveEmptyLength,
-            Npcs.Count);
+        // Temporarily disabled: this runs on every update and can flood Debug logs.
 
         TargetCount = Npcs.Count(TargetsCount);
         AddCount = Npcs.Count(IsAdd);

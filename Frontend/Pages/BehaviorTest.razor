@@ -7,6 +7,7 @@
 @inject AddonBits bits
 @inject KeyBindingsReader keyBindingsReader
 @inject IJSRuntime JSRuntime
+@inject Frontend.Services.IBehaviorTestHotkey behaviorTestHotkey
 
 <div class="behavior-test container-fluid">
     <header class="bt-header">
@@ -42,6 +43,7 @@
             <div class="d-flex gap-2 mt-3">
                 <Button Color="ButtonColor.Primary" disabled="@(string.IsNullOrWhiteSpace(className) || IsRunning)" @onclick="LoadConfig">加载配置</Button>
                 <Button Color="ButtonColor.Success" disabled="@(LoadedConfig == null || IsRunning || !addonReader.CanRunBot)" @onclick="StartTest">开始测试</Button>
+                <span class="small text-muted align-self-center">F4 开始 / 停止</span>
                 @if (LoadedConfig != null && !addonReader.CanRunBot)
                 {
                     <span class="small text-warning align-self-center">插件尚未就绪：@addonReader.BotReadinessReason</span>
@@ -167,14 +169,15 @@
     }
     private bool HasRouteForTargetSearch => (LoadedConfig?["Paths"] is Newtonsoft.Json.Linq.JArray routes && routes.Count>0) || (LoadedConfig?["PathsFilenames"] is Newtonsoft.Json.Linq.JArray routeGroups && routeGroups.Count>0) || !string.IsNullOrWhiteSpace(ActualPath);
     private IEnumerable<string> Files(string root) { if(!Directory.Exists(root)) return []; return Directory.EnumerateFiles(root,"*.json",SearchOption.AllDirectories).Select(x=>Path.GetRelativePath(root,x)).OrderBy(x=>x,StringComparer.OrdinalIgnoreCase); }
-    protected override void OnInitialized(){ addonReader.AddonDataChanged += Changed; bot.StatusChanged += OnBotStatusChanged; }
+    protected override void OnInitialized(){ addonReader.AddonDataChanged += Changed; bot.StatusChanged += OnBotStatusChanged; behaviorTestHotkey.Pressed += OnBehaviorTestHotkeyPressed; behaviorTestHotkey.Activate(); }
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (firstRender)
             await RestoreSelection();
     }
-    public void Dispose(){ addonReader.AddonDataChanged -= Changed; bot.StatusChanged -= OnBotStatusChanged; }
+    public void Dispose(){ addonReader.AddonDataChanged -= Changed; bot.StatusChanged -= OnBotStatusChanged; behaviorTestHotkey.Pressed -= OnBehaviorTestHotkeyPressed; behaviorTestHotkey.Deactivate(); }
     private void OnBotStatusChanged()=>_ = InvokeAsync(StateHasChanged);
+    private void OnBehaviorTestHotkeyPressed()=>_ = InvokeAsync(HandleF4Shortcut);
     private bool TryGetNextWaypoint(out System.Numerics.Vector3 point){point=default;try{if(bot.GoapAgent?.CurrentGoal is Core.IRouteProvider route&&route.HasNext()){point=route.NextMapPoint();return true;}}catch(Exception){/* Route state can change while the agent updates its waypoint stack. */}return false;}
     private async void Changed(){
         try{
@@ -231,6 +234,13 @@
     private Core.GoalFactory.TestModules CurrentModules()=>new(PathMoveSelected,ModuleList.First(x=>x.Key=="Wait").Enabled,PullSelected,CombatSelected,ModuleList.First(x=>x.Key=="Adhoc").Enabled,false,ModuleList.First(x=>x.Key=="NPC").Enabled,WanderSelected,wanderRadius,TargetCombat:TargetCombatSelected);
     private async Task StartTest(){Error=null;try{if(LoadedConfig==null)throw new InvalidOperationException("请先选择职业 JSON，并确认配置已成功加载。");if(!addonReader.CanRunBot)throw new InvalidOperationException($"插件核心数据尚未就绪：{addonReader.BotReadinessReason}。先点 Init State 刷新插件状态，等核心帧数据就绪后再开始。");if(bot is not BotController controller)throw new InvalidOperationException("当前运行环境不支持测试 Session。");controller.CreateBehaviorTestSession(className,ActualPath,CurrentModules());AddLog("Create Test Session");foreach(var goal in bot.GoapAgent!.AvailableGoals)AddLog($"Register Goal: {goal.Name}");controller.SetBotActive(true);if(!IsRunning)throw new InvalidOperationException($"Bot 未能启动：{addonReader.BotReadinessReason}");AddLog("Bot Started");}catch(Exception ex){Error=ex.Message;}await InvokeAsync(StateHasChanged);}
     private void StopTest(){Error=null;if(bot is BotController controller)controller.SetBotActive(false);else bot.ToggleBotStatus();AddLog("Bot Stopped");}
+    private async Task HandleF4Shortcut()
+    {
+        if (IsRunning)
+            StopTest();
+        else
+            await StartTest();
+    }
     private async Task TogglePause(){
         try{
             if(bot is not BotController controller)throw new InvalidOperationException("当前运行环境不支持测试 Session。");

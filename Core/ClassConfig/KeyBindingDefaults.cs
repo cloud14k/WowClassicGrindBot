@@ -47,7 +47,7 @@ public static class KeyBindingDefaults
         // ===== Targeting =====
         { BindingID.TARGETNEARESTENEMY, new(BindingID.TARGETNEARESTENEMY, "Tab",      ConsoleKey.Tab,      "TAB",            9) },
         { BindingID.TARGETLASTTARGET,   new(BindingID.TARGETLASTTARGET,   "G",        ConsoleKey.G,        "G",             71) },
-        { BindingID.ASSISTTARGET,       new(BindingID.ASSISTTARGET,       "F",        ConsoleKey.F,        "F",             70) },
+        { BindingID.ASSISTTARGET,       new(BindingID.ASSISTTARGET,       "Ctrl-F",   ConsoleKey.F,        "F",             70, Modifier: ModifierKey.Ctrl) },
         { BindingID.TARGETPET,          new(BindingID.TARGETPET,          "Multiply", ConsoleKey.Multiply, "NUMPADMULTIPLY", 106) },
         // ALT-PAGEUP: TARGETFOCUS (TBC+) or TARGETPARTYMEMBER1 (Vanilla) - version dependent, modifiers come from runtime
 

@@ -14,10 +14,11 @@ public sealed class AddonFrameTimeoutException : TimeoutException
 public sealed class Wait : IDisposable
 {
     public const int FRAME_TIMEOUT_MS = 1000;
-    private readonly ManualResetEventSlim globalTime;
+    private readonly ManualResetEventSlim? globalTime;
+    private readonly object frameSync = new();
+    private long frameGeneration;
     private readonly CancellationToken token;
     private readonly RecordInt? globalTimeRecord;
-    private readonly bool ownsGlobalTime;
 
     // Wait is process-wide; session cancellation belongs to the executing thread.
     [ThreadStatic] private static CancellationToken executionToken;
@@ -44,8 +45,6 @@ public sealed class Wait : IDisposable
 
     public Wait(AddonReader addonReader, CancellationTokenSource cts)
     {
-        globalTime = new(false);
-        ownsGlobalTime = true;
         RecordInt frameClock = addonReader.GlobalTime;
         globalTimeRecord = frameClock;
         frameClock.Changed += OnGlobalTimeChanged;
@@ -58,14 +57,19 @@ public sealed class Wait : IDisposable
         token = cts.Token;
     }
 
-    private void OnGlobalTimeChanged() => globalTime.Set();
+    private void OnGlobalTimeChanged()
+    {
+        lock (frameSync)
+        {
+            frameGeneration++;
+            Monitor.PulseAll(frameSync);
+        }
+    }
 
     public void Dispose()
     {
         if (globalTimeRecord is not null)
             globalTimeRecord.Changed -= OnGlobalTimeChanged;
-        if (ownsGlobalTime)
-            globalTime.Dispose();
     }
 
     private void CheckCancellation()
@@ -77,21 +81,46 @@ public sealed class Wait : IDisposable
 
     private bool NextFrame(int timeoutMs, CancellationToken cancellation = default)
     {
+        if (globalTimeRecord is not null)
+            return NextAddonFrame(timeoutMs, cancellation);
+
         long start = GetTimestamp();
         do
         {
             CheckCancellation();
             if (cancellation.IsCancellationRequested) return false;
             int remaining = Math.Max(0, timeoutMs - (int)GetElapsedTime(start).TotalMilliseconds);
-            if (globalTime.Wait(Math.Min(remaining, 50), token))
+            ManualResetEventSlim frameUpdated = globalTime!;
+            if (frameUpdated.Wait(Math.Min(remaining, 50), token))
             {
                 CheckCancellation();
                 if (cancellation.IsCancellationRequested) return false;
-                globalTime.Reset();
+                frameUpdated.Reset();
                 return true;
             }
         } while (GetElapsedTime(start).TotalMilliseconds < timeoutMs);
         return false;
+    }
+
+    private bool NextAddonFrame(int timeoutMs, CancellationToken cancellation)
+    {
+        long start = GetTimestamp();
+        lock (frameSync)
+        {
+            long observedGeneration = frameGeneration;
+            while (frameGeneration == observedGeneration)
+            {
+                CheckCancellation();
+                if (cancellation.IsCancellationRequested) return false;
+
+                int remaining = Math.Max(0, timeoutMs - (int)GetElapsedTime(start).TotalMilliseconds);
+                if (remaining == 0) return false;
+                Monitor.Wait(frameSync, Math.Min(remaining, 50));
+            }
+        }
+
+        CheckCancellation();
+        return !cancellation.IsCancellationRequested;
     }
 
     public void Update() => Update(CancellationToken.None);

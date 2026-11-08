@@ -36,6 +36,7 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
     private readonly CancellationToken token;
 
     private bool canRun;
+    private bool skinningToolWarningLogged;
     private int bagHashNewOrStackGain;
 
     private readonly List<SkinCorpseEvent> corpses = new();
@@ -66,7 +67,7 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
 
         this.token = cts.Token;
 
-        canRun = HaveItemRequirement();
+        canRun = CheckItemRequirement();
         bagReader.DataChanged -= BagReader_DataChanged;
         bagReader.DataChanged += BagReader_DataChanged;
         equipmentReader.OnEquipmentChanged -= EquipmentReader_OnEquipmentChanged;
@@ -84,7 +85,11 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
         equipmentReader.OnEquipmentChanged -= EquipmentReader_OnEquipmentChanged;
     }
 
-    public override bool CanRun() => canRun;
+    // For skinning, the client itself is authoritative about profession/tool
+    // requirements when the corpse interaction starts. A static item-ID allowlist
+    // can become stale across client variants, so do not block the goal before it
+    // can inspect the corpse cursor and report the game's actual cast result.
+    public override bool CanRun() => classConfig.Skin || canRun;
 
     public void OnGoapEvent(GoapEventArgs e)
     {
@@ -344,12 +349,32 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
 
     private void EquipmentReader_OnEquipmentChanged(object? sender, (int, int) e)
     {
-        canRun = HaveItemRequirement();
+        canRun = CheckItemRequirement();
     }
 
     private void BagReader_DataChanged()
     {
-        canRun = HaveItemRequirement();
+        canRun = CheckItemRequirement();
+    }
+
+    private bool CheckItemRequirement()
+    {
+        bool hasRequiredItem = HaveItemRequirement();
+        if (classConfig.Skin && !hasRequiredItem && !skinningToolWarningLogged)
+        {
+            string bagItems = string.Join(",", bagReader.BagItems.ConvertAll(x =>
+                $"{x.Item.Entry}:{x.Item.Name}"));
+            logger.LogWarning(
+                "Skinning cannot run: no recognized skinning tool. Checked item IDs: 7005, 12709, 19901, 269716, 40772, 40893. Bag items: {BagItems}. Equipped item IDs: {EquippedItems}",
+                bagItems, equipmentReader.ToStringList());
+            skinningToolWarningLogged = true;
+        }
+        else if (hasRequiredItem)
+        {
+            skinningToolWarningLogged = false;
+        }
+
+        return hasRequiredItem;
     }
 
     private bool HaveItemRequirement()
@@ -362,12 +387,14 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
             bagReader.HasItem(7005) ||
             bagReader.HasItem(12709) ||
             bagReader.HasItem(19901) ||
+            bagReader.HasItem(269716) || // Forever: Keen Skinning Knife
             bagReader.HasItem(40772) || // army knife
             bagReader.HasItem(40893) ||
 
             equipmentReader.HasItem(7005) ||
             equipmentReader.HasItem(12709) ||
-            equipmentReader.HasItem(19901);
+            equipmentReader.HasItem(19901) ||
+            equipmentReader.HasItem(269716); // Forever: Keen Skinning Knife
         }
 
         if (classConfig.Mine || classConfig.Salvage)

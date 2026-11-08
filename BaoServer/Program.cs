@@ -150,7 +150,11 @@ public static class Program
 
         services.AddCoreFrontend();
 
-        services.AddHostedService<GlobalBotHotkeyService>();
+        services.AddSingleton<GlobalBotHotkeyService>();
+        services.AddSingleton<Frontend.Services.IBehaviorTestHotkey>(
+            provider => provider.GetRequiredService<GlobalBotHotkeyService>());
+        services.AddHostedService<GlobalBotHotkeyService>(
+            provider => provider.GetRequiredService<GlobalBotHotkeyService>());
 
         services.AddSingleton(provider =>
             provider.GetRequiredService<IOptions<JsonOptions>>().Value.SerializerOptions);

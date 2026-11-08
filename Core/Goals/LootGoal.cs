@@ -91,6 +91,11 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
 
     public override void OnEnter()
     {
+        // A LootGoal instance can be reused across plans. Do not carry the previous
+        // corpse's gatherability into this loot transaction.
+        canGather = false;
+        targetId = 0;
+
         trainingRecorder.RecordEvent("LootStart");
         stopMoving.StopForward();
 
@@ -133,6 +138,9 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
 
     private void WaitForLosingTarget()
     {
+        if (bits.Target() && bits.Target_Dead())
+            return;
+
         float elapsedMs = wait.Until(playerReader.DoubleNetworkLatency, bits.NoTarget);
 
         LogLostTarget(logger, elapsedMs);
@@ -148,14 +156,28 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
 
     private bool TryLoot()
     {
-        bool keyboardSuccessful = LootKeyboard();
-        if (!keyboardSuccessful)
+        bool reachedCorpse = LootKeyboard();
+        int maxTimeLootWindowOpenMs =
+            Math.Max(playerReader.DoubleNetworkLatency, Loot.LOOTFRAME_OPEN_TIME_MS);
+
+        // LootKeyboard reports that the corpse was targeted/reached. That does
+        // not prove an interaction opened a loot transaction, especially when
+        // SoftInteract is disabled and LastTarget is used. Give the client its
+        // normal response window before deciding that keyboard looting worked.
+        if (reachedCorpse && wait.Until(maxTimeLootWindowOpenMs, LootWindowOpen) >= 0)
         {
-            LogKeyboardLootFailed(logger, bits.Target());
+            return true;
+        }
+
+        if (reachedCorpse)
+        {
+            logger.LogWarning(
+                "Keyboard reached corpse but no loot transaction was observed; trying cursor loot. Target={HasTarget} LootStatus={LootStatus}",
+                bits.Target(), playerReader.LootEvent.Value);
         }
         else
         {
-            return true;
+            LogKeyboardLootFailed(logger, bits.Target());
         }
 
         return !input.KeyboardOnly && LootMouse();
@@ -184,6 +206,10 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
         {
             trainingRecorder.RecordEvent("LootSuccess");
             LogLootSuccess(logger, availableItems, windowOpenElapsedMs, windowClosedElapsedMs);
+            // Keyboard looting can succeed before LootMouse reaches its corpse-target
+            // branch, where gatherability used to be checked. Evaluate it here so
+            // every successful loot path can queue a skinnable corpse.
+            CheckForCanGather();
         }
         else
         {
@@ -272,7 +298,7 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
         npcNameTargeting.WaitForUpdate();
 
         ReadOnlySpan<CursorType> types = [CursorType.Loot, CursorType.Vendor];
-        if (!npcNameTargeting.FindBy(types, token, rightClick: true))
+        if (!npcNameTargeting.FindBy(types, token))
         {
             logger.LogWarning("Loot corpse scan found no lootable nameplate. TrackedCorpses={Count}",
                 corpseLocations.Count);
@@ -358,14 +384,47 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
 
     private void CheckForCanGather()
     {
-        if (!classConfig.GatherCorpse ||
-            areaDb.CurrentArea == null)
+        if (!classConfig.GatherCorpse)
+        {
+            logger.LogInformation(
+                "Cannot evaluate corpse gathering: Skin={Skin} Herb={Herb} Mine={Mine} Salvage={Salvage}",
+                classConfig.Skin, classConfig.Herb, classConfig.Mine, classConfig.Salvage);
             return;
+        }
 
-        targetId = playerReader.TargetId;
-        Area area = areaDb.CurrentArea;
+        int currentTargetId = playerReader.TargetId;
+        if (currentTargetId > 0)
+        {
+            targetId = currentTargetId;
+        }
 
-        canGather = GatherAvailable(classConfig, areaDb, area, targetId);
+        if (targetId <= 0)
+        {
+            canGather = false;
+            logger.LogWarning("Cannot evaluate corpse gathering: no creature target ID is available.");
+            return;
+        }
+
+        Area? area = areaDb.CurrentArea;
+
+        if (area == null && (classConfig.Herb || classConfig.Mine || classConfig.Salvage))
+        {
+            logger.LogWarning(
+                "Current area is not loaded; area-based gathering checks are unavailable. TargetId={TargetId}",
+                targetId);
+        }
+
+        bool skinAvailable = false;
+        if (classConfig.Skin)
+        {
+            bool creatureFound = areaDb.TryGetCreature(targetId, out Creature creature);
+            skinAvailable = creatureFound && creature.SkinLoot != 0;
+            logger.LogInformation(
+                "Skinning metadata: TargetId={TargetId} CreatureFound={CreatureFound} SkinLoot={SkinLoot} Available={Available}",
+                targetId, creatureFound, creatureFound ? creature.SkinLoot : 0, skinAvailable);
+        }
+
+        canGather = skinAvailable || (area != null && GatherAvailable(classConfig, areaDb, area, targetId));
 
         LogShouldGather(logger, targetId, canGather);
     }
@@ -449,7 +508,13 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
             }
         }
 
-        return LootKeyboard();
+        bool reachedCorpse = LootKeyboard();
+        if (!reachedCorpse)
+            return false;
+
+        int maxTimeLootWindowOpenMs =
+            Math.Max(playerReader.DoubleNetworkLatency, Loot.LOOTFRAME_OPEN_TIME_MS);
+        return wait.Until(maxTimeLootWindowOpenMs, LootWindowOpen) >= 0;
     }
 
     private bool LootKeyboard()
@@ -478,22 +543,16 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
             }
         }
 
-        if (!bits.Target())
+        if (!SelectCorpseTargetWithRetries())
         {
-            input.PressLastTargetAndWait(wait, bits.Target);
-
-            if (state.RecentlyLooted.Contains(playerReader.TargetGuid))
-            {
-                logger.LogError("Keyboard target already looted 2");
-                input.PressClearTarget();
-                wait.Update();
-            }
+            LogWarning("Keyboard No target found after TargetLastTarget retries!");
+            return false;
         }
 
         if (bits.Target())
         {
             int targetGuid = playerReader.TargetGuid;
-            Log($"Keyboard last target {targetGuid}!");
+            Log($"Loot target selected {targetGuid}!");
             if (state.RecentlyLooted.Contains(targetGuid))
             {
                 input.PressClearTarget();
@@ -503,14 +562,8 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
             }
             else
             {
-                Log($"Keyboard last target found!");
+                Log($"Loot target found {targetGuid}!");
             }
-        }
-
-        if (!bits.Target())
-        {
-            LogWarning($"Keyboard No target found!");
-            return false;
         }
 
         if (!bits.Target_Dead())
@@ -525,7 +578,71 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
 
         CheckForCanGather();
 
-        return (bits.Target() && playerReader.MinRangeZero()) || MoveToTargetAndReached();
+        bool reachedCorpse = (bits.Target() && playerReader.MinRangeZero()) || MoveToTargetAndReached();
+        if (!reachedCorpse)
+            return false;
+
+        // The old keyboard flow interacted again once the dead target was in
+        // range. The earlier soft-interact attempt can happen before LastTarget
+        // has selected this corpse, so it is not enough to prove this corpse was
+        // actually opened.
+        bool targetInteractAllowed = !bits.SoftInteract_Enabled() ||
+            !bits.SoftInteract() || EligibleCorpseSoftTargetExists();
+        if (targetInteractAllowed && !LootWindowOpen())
+        {
+            input.PressInteract();
+            wait.Update();
+        }
+
+        return true;
+    }
+
+    private bool SelectCorpseTargetWithRetries()
+    {
+        const int maxAttempts = 3;
+        const int targetWaitMs = 500;
+        int expectedGuid = GetClosestCorpse()?.PackedGuid ?? 0;
+
+        bool IsExpectedCorpseTarget() => bits.Target() && bits.Target_Dead() &&
+            !state.RecentlyLooted.Contains(playerReader.TargetGuid) &&
+            (expectedGuid == 0 || playerReader.TargetGuid == expectedGuid);
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            if (IsExpectedCorpseTarget())
+            {
+                logger.LogInformation(
+                    "Expected corpse {TargetGuid} is already selected; skipping TargetLastTarget.",
+                    playerReader.TargetGuid);
+                return true;
+            }
+
+            int previousGuid = bits.Target() ? playerReader.TargetGuid : 0;
+            if (state.RecentlyLooted.Contains(previousGuid))
+                logger.LogWarning("TargetLastTarget is currently on an already looted corpse {TargetGuid}.",
+                    previousGuid);
+
+            // TargetLastTarget toggles between recent targets. Keep the current
+            // target while retrying so each G can advance to the previous one;
+            // clearing first can erase the toggle state and repeat the same miss.
+            input.PressLastTarget();
+            wait.Until(targetWaitMs, () => bits.Target() &&
+                playerReader.TargetGuid != previousGuid);
+            if (IsExpectedCorpseTarget())
+            {
+                logger.LogInformation(
+                    "TargetLastTarget selected corpse {TargetGuid} on attempt {Attempt}/{MaxAttempts}.",
+                    playerReader.TargetGuid, attempt, maxAttempts);
+                return true;
+            }
+
+            logger.LogWarning(
+                "TargetLastTarget attempt {Attempt}/{MaxAttempts} did not select expected corpse. HasTarget={HasTarget} TargetGuid={TargetGuid} Dead={Dead} ExpectedGuid={ExpectedGuid}",
+                attempt, maxAttempts, bits.Target(), playerReader.TargetGuid,
+                bits.Target() && bits.Target_Dead(), expectedGuid);
+        }
+
+        return false;
     }
 
     private bool EligibleCorpseSoftTargetExists() =>

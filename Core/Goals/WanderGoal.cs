@@ -100,7 +100,11 @@ public sealed class WanderGoal : GoapGoal, IGoapEventListener, IRouteProvider, I
     public override void Update()
     {
         if (Volatile.Read(ref searchFailure) is Exception failure)
+        {
+            if (failure is AddonFrameTimeoutException)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
             throw new InvalidOperationException("Wander target search failed.", failure);
+        }
 
         if (bits.Target() && bits.Target_Dead())
             input.PressClearTarget();
@@ -155,7 +159,7 @@ public sealed class WanderGoal : GoapGoal, IGoapEventListener, IRouteProvider, I
     private void InitialiseNavmesh()
     {
         navmesh = pather.GetQueryNavmeshForMap(mapId)
-            ?? throw new InvalidOperationException("当前地图没有可用的导航网格，无法在指定半径内漫游。");
+            ?? throw new InvalidOperationException(pather.DescribeMissingQueryNavmesh(mapId));
         // The addon provides map X/Y but no player height. On a fresh session
         // WorldPosZ is zero, so resolve the walkable surface before the tight
         // snap and floor checks below.

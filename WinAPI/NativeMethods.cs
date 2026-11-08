@@ -79,10 +79,13 @@ public static partial class NativeMethods
     public const uint PM_NOREMOVE = 0x0000;
     public const uint WM_QUIT = 0x0012;
     public const uint WM_HOTKEY = 0x0312;
+    public const uint WM_APP = 0x8000;
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_CONTROL = 0x0002;
+    public const uint MOD_NOREPEAT = 0x4000;
     public const uint VK_F1 = 0x0070;
     public const uint VK_F2 = 0x0071;
+    public const uint VK_F4 = 0x0073;
 
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Microsoft.Extensions.Logging;
 
 namespace Core;
 
@@ -12,6 +13,8 @@ public sealed class CombatLog : IReader
     private const int PET_ENGAGEMENT_TIMEOUT_MS = 10_000;
 
     private readonly AddonBits bits;
+    private readonly ILogger<CombatLog>? logger;
+    private readonly HashSet<int> observedTargetDeaths = [];
 
     private bool wasInCombat;
 
@@ -81,9 +84,10 @@ public sealed class CombatLog : IReader
     /// </summary>
     public bool PlayerOrPetCombat() => bits.Combat() || PetEngaged;
 
-    public CombatLog(AddonBits bits)
+    public CombatLog(AddonBits bits, ILogger<CombatLog>? logger = null)
     {
         this.bits = bits;
+        this.logger = logger;
 
         DamageDoneGuid = new RecordInt(64);
         DamageTakenGuid = new RecordInt(65);
@@ -100,6 +104,7 @@ public sealed class CombatLog : IReader
     {
         wasInCombat = false;
         petTargetGuid = 0;
+        observedTargetDeaths.Clear();
 
         DamageDone.Clear();
         DamageTaken.Clear();
@@ -166,27 +171,45 @@ public sealed class CombatLog : IReader
         // Observed death and kill credit are different signals. Somebody
         // else's kill must retire this threat without producing our corpse.
         int targetGuid = reader.GetInt(57);
-        if (bits.Target() && bits.Target_Dead() && targetGuid > 0)
+        if (bits.Target() && targetGuid > 0)
         {
-            RecordDeath(targetGuid);
-            // Publish the observed dead transition before the combat-exit cleanup
-            // below can clear RecentlyDead. The GOAP listener filters this against
-            // its last target/combat snapshot before treating it as our corpse.
-            TargetDeathObserved?.Invoke(targetGuid);
-        }
-
-        if (DeadGuid.Updated(reader) && DeadGuid.Value > 0)
-        {
-            int deadGuid = DeadGuid.Value;
-            RecordDeath(deadGuid);
-
-            if (deadGuid == PLAYER_DEATH_EVENT)
+            if (bits.Target_Dead())
             {
-                PlayerDeath?.Invoke();
+                if (observedTargetDeaths.Add(targetGuid))
+                {
+                    RecordDeath(targetGuid);
+                    // Publish this corpse transition once, before combat-exit
+                    // cleanup can clear RecentlyDead.
+                    TargetDeathObserved?.Invoke(targetGuid);
+                }
             }
             else
             {
-                KillCredit?.Invoke();
+                // Spawn GUIDs can be reused after a creature respawns. A live
+                // observation starts a new target life cycle for this GUID.
+                observedTargetDeaths.Remove(targetGuid);
+            }
+        }
+
+        bool deadGuidUpdated = DeadGuid.Updated(reader);
+        if (DeadGuid.Value > 0)
+        {
+            int deadGuid = DeadGuid.Value;
+            if (deadGuidUpdated)
+            {
+                logger?.LogInformation(
+                    "CombatLog consumed kill-credit cell 66 TargetGuid={TargetGuid}",
+                    deadGuid);
+                RecordDeath(deadGuid);
+
+                if (deadGuid == PLAYER_DEATH_EVENT)
+                {
+                    PlayerDeath?.Invoke();
+                }
+                else
+                {
+                    KillCredit?.Invoke();
+                }
             }
         }
 

@@ -243,6 +243,10 @@ DataToColor.lastCastEndTime = 0
 DataToColor.CastNum = 0
 
 DataToColor.targetChanged = true
+-- Keep the last target snapshot so PLAYER_TARGET_DIED can still identify the
+-- corpse if the client clears UnitExists("target") before dispatching the event.
+DataToColor.lastObservedTargetGUID = nil
+DataToColor.lastObservedTargetTapDenied = false
 
 DataToColor.autoFollow = false
 DataToColor.moving = false
@@ -283,7 +287,11 @@ DataToColor.eligibleKillCredit = {}
 
 DataToColor.CombatDamageDoneQueue = DataToColor.TimedQueue:new(COMBAT_LOG_ITERATION_FRAME_CHANGE_RATE, 0)
 DataToColor.CombatDamageTakenQueue = DataToColor.TimedQueue:new(COMBAT_LOG_ITERATION_FRAME_CHANGE_RATE, 0)
-DataToColor.CombatCreatureDiedQueue = DataToColor.TimedQueue:new(COMBAT_LOG_ITERATION_FRAME_CHANGE_RATE, 0)
+-- Keep the one-shot kill GUID visible long enough for the external screenshot
+-- reader to sample it. Five game frames may be too short under capture jitter;
+-- combat rate limits do not need to govern
+-- death GUID delivery.
+DataToColor.CombatCreatureDiedQueue = DataToColor.TimedQueue:new(COMBAT_LOG_ITERATION_FRAME_CHANGE_RATE * 20, 0)
 DataToColor.CombatMissTypeQueue = DataToColor.TimedQueue:new(COMBAT_LOG_ITERATION_FRAME_CHANGE_RATE, 0)
 DataToColor.EnemySummonQueue = DataToColor.TimedQueue:new(COMBAT_LOG_ITERATION_FRAME_CHANGE_RATE, 0)
 
@@ -397,6 +405,9 @@ function DataToColor:RegisterSlashCommands()
     DataToColor:RegisterChatCommand('tw14kcpu', 'GetCPUImpact')
     DataToColor:RegisterChatCommand('tw14kflush', 'SafeFlushState')
     DataToColor:RegisterChatCommand('tw14kbindings', 'SetDefaultBindings')
+    DataToColor:RegisterChatCommand('tw14kassistbind', function()
+        DataToColor:SetAssistTargetBinding()
+    end)
     DataToColor:RegisterChatCommand('tw14kreadbindings', 'ResendBindingQueue')
     DataToColor:RegisterChatCommand('tw14kreadqueues', function()
         DataToColor:ResendBindingQueue()
@@ -407,10 +418,14 @@ function DataToColor:RegisterSlashCommands()
     DataToColor:RegisterChatCommand('tw14kkilldiag', function()
         local d = DataToColor.KillEventDiag or {}
         DataToColor:Print(string.format(
-            "KillDiag v7 targetEvent=%s targetDeaths=%d targetCredited=%d targetIgnored=%d lastTarget=%s world=%d native=%d path=%s registered=%s regError=%s api=%s cbArgs=%d handler=%d npc=%d playerHit=%d petHit=%d deaths=%d credited=%d uncredited=%d lastNpc=%s guid=%s lastDeath=%s eligible=%s",
-            tostring(d.targetDiedRegistered or false), d.targetDeaths or 0,
+            "KillDiag v11 targetEvent=%s targetDeaths=%d pollDeaths=%d targetCredited=%d targetIgnored=%d lastTarget=%s queuedGuid=%d pixel66Guid=%d pixel66Emits=%d pixel66Tick=%d pendingGuid=%d cachedGuid=%s world=%d native=%d path=%s registered=%s regError=%s api=%s cbArgs=%d handler=%d npc=%d playerHit=%d petHit=%d deaths=%d credited=%d uncredited=%d lastNpc=%s guid=%s lastDeath=%s eligible=%s",
+            tostring(d.targetDiedRegistered or false), d.targetDeaths or 0, d.targetPollDeaths or 0,
             d.targetDeathsCredited or 0, d.targetDeathsIgnored or 0,
             tostring(d.lastTargetDeathGUID or "none"),
+            d.lastQueuedGuid or 0,
+            d.lastPixel66Guid or 0, d.pixel66Emits or 0, d.lastPixel66Tick or 0,
+            DataToColor.CombatCreatureDiedQueue:peek() or 0,
+            tostring(d.lastDeathUsedCachedGuid or false),
             d.worldEvents or 0, d.nativeEvents or 0, tostring(d.listenerPath or "none"), tostring(d.listenerRegistered or false), string.sub(tostring(d.listenerError or "none"), 1, 55), tostring(d.apiStatus or "none"), d.callbackArgs or 0, d.combatLogEvents or 0,
             d.npcEvents or 0, d.playerNpcHits or 0,
             d.petNpcHits or 0, d.npcDeaths or 0, d.creditedDeaths or 0,
@@ -1383,7 +1398,13 @@ function DataToColor:CreateFrames()
             Pixel(int, DataToColor.lastCastEvent, 62)
             Pixel(int, DataToColor.lastCastSpellId, 63)
 
-            Pixel(int, DataToColor.CombatCreatureDiedQueue:shift(globalTick) or 0, 66)
+            local deathGuidPixel = DataToColor.CombatCreatureDiedQueue:shift(globalTick) or 0
+            Pixel(int, deathGuidPixel, 66)
+            if deathGuidPixel > 0 and deathGuidPixel ~= DataToColor.KillEventDiag.lastPixel66Guid then
+                DataToColor.KillEventDiag.lastPixel66Guid = deathGuidPixel
+                DataToColor.KillEventDiag.pixel66Emits = DataToColor.KillEventDiag.pixel66Emits + 1
+                DataToColor.KillEventDiag.lastPixel66Tick = globalTick
+            end
             Pixel(int, DataToColor.CombatDamageDoneQueue:shift(globalTick) or 0, 64)
             Pixel(int, DataToColor.CombatDamageTakenQueue:shift(globalTick) or 0, 65)
             Pixel(int, DataToColor.CombatMissTypeQueue:shift(globalTick) or 0, 67)

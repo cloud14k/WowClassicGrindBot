@@ -85,6 +85,7 @@ public sealed partial class AddonReader : IAddonReader
     private int previousGlobalTime;
 
     private int lastTargetGuid = -1;
+    private int lastDeathQueueCellValue;
     public string TargetName { get; private set; } = string.Empty;
 
     private int lastMouseOverId = -1;
@@ -129,6 +130,25 @@ public sealed partial class AddonReader : IAddonReader
     {
         IAddonDataProvider reader = this.reader;
         reader.UpdateData();
+
+        // Cell 66 is the addon-to-C# kill-credit handoff. Log only transitions
+        // involving a nonzero GUID so a missing queue value can be separated
+        // from a C# reader/GOAP issue without adding per-frame log noise.
+        int deathQueueCellValue = reader.Data.Length > 66 ? reader.GetInt(66) : -1;
+        if (deathQueueCellValue != lastDeathQueueCellValue)
+        {
+            int previousDeathQueueCellValue = lastDeathQueueCellValue;
+            lastDeathQueueCellValue = deathQueueCellValue;
+            if (deathQueueCellValue > 0 || previousDeathQueueCellValue > 0)
+            {
+                logger.LogInformation(
+                    "Addon death queue cell 66 changed {PreviousGuid}->{CurrentGuid}; targetGuidCell57={TargetGuid} bits1Cell8={Bits1}",
+                    previousDeathQueueCellValue,
+                    deathQueueCellValue,
+                    reader.Data.Length > 57 ? reader.GetInt(57) : -1,
+                    reader.Data.Length > 8 ? reader.GetInt(8) : -1);
+            }
+        }
 
         // A valid Forever frame can still have unavailable combat data. Clear
         // readiness immediately, but keep clock and read-only metadata queues

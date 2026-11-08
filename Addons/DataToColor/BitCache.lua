@@ -430,8 +430,23 @@ end
 local function UpdatePolledValues()
     -- A target can die without our kill credit. UNIT_HEALTH may run before
     -- UnitIsDead changes, with no subsequent event to repair the cached bit.
-    bits1Cache.targetExists = UnitExists(DataToColor.C.unitTarget) or false
-    bits1Cache.targetIsDead = UnitIsDeadOrGhost(DataToColor.C.unitTarget) or false
+    local target = DataToColor.C.unitTarget
+    local targetIsDead = UnitIsDeadOrGhost(target) or false
+    bits1Cache.targetExists = UnitExists(target) or false
+    bits1Cache.targetIsDead = targetIsDead
+    local targetGUID = UnitGUID(target)
+    if targetGUID then
+        DataToColor.lastObservedTargetGUID = targetGUID
+        DataToColor.lastObservedTargetTapDenied = DataToColor:UnitIsTapDenied(target) or false
+        if targetIsDead and DataToColor.HandleTargetDeath then
+            DataToColor:HandleTargetDeath(targetGUID, DataToColor.lastObservedTargetTapDenied, false, true)
+        elseif not targetIsDead then
+            DataToColor.lastPolledDeathGUID = nil
+            if DataToColor.lastHandledTargetDeathGUID == targetGUID then
+                DataToColor.lastHandledTargetDeathGUID = nil
+            end
+        end
+    end
     bits2Cache.petTargetIsDead = UnitIsDeadOrGhost(DataToColor.C.unitPetTarget) or false
 
     -- Movement/position states - must be real-time for accurate bot behavior

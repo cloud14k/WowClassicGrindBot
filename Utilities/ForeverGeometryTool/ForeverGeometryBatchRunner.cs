@@ -32,7 +32,8 @@ public sealed record ForeverGeometryBatchRequest(
     float PaddingYards = TileGeometryExtractor.PaddingYd,
     float? MinWorldZ = null,
     bool Resume = false,
-    IReadOnlyCollection<AdtCoordinate>? AdtList = null);
+    IReadOnlyCollection<AdtCoordinate>? AdtList = null,
+    int Workers = 1);
 
 public sealed record ForeverGeometryBatchResult(string StateFile, int SourceCount, int TileCount,
     int ReusedSourceCount, int ReusedTileCount, int FailedTaskCount, long ElapsedMilliseconds,
@@ -50,6 +51,7 @@ public sealed record ForeverGeometryPublicationResult(string StateFile, string M
 public static class ForeverGeometryBatchRunner
 {
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> LastStateSaveUtc = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> StateSaveLocks = new(StringComparer.OrdinalIgnoreCase);
     private static readonly TimeSpan StateCheckpointInterval = TimeSpan.FromSeconds(15);
 
     public const string StateFormat = "wow-forever-geometry-batch-v1";
@@ -256,8 +258,12 @@ public static class ForeverGeometryBatchRunner
         SaveState(statePath, state);
         int reusedTiles = 0;
 
-        foreach ((int tileX, int tileZ) in targetTiles)
+        System.Threading.Tasks.Parallel.ForEach(targetTiles,
+            new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = request.Workers },
+            tileCoordinate =>
         {
+            int tileX = tileCoordinate.X;
+            int tileZ = tileCoordinate.Z;
             BatchTileTask task = state.TileTasks.Single(item => item.TileX == tileX && item.TileZ == tileZ);
             BatchSourceTask[] contributors = state.SourceTasks
                 .Where(item => item.ContributingTiles.Any(pair => pair[0] == tileX && pair[1] == tileZ))
@@ -267,7 +273,7 @@ public static class ForeverGeometryBatchRunner
                 task.Status = "failed";
                 task.FailureReason = $"No selected source ADT contributes geometry to tile ({tileX},{tileZ}).";
                 SaveState(statePath, state);
-                continue;
+                return;
             }
 
             GeometrySourceRecord[] contributorRecords = contributors.Select(ToSourceRecord).ToArray();
@@ -298,8 +304,8 @@ public static class ForeverGeometryBatchRunner
                     task.ConnectedPathSucceeded = oneTile.ConnectedPathSucceeded;
                     if (task.DnmReadbackSucceeded && task.HeightQuerySucceeded && task.ConnectedPathSucceeded)
                     {
-                        reusedTiles++;
-                        continue;
+                        System.Threading.Interlocked.Increment(ref reusedTiles);
+                        return;
                     }
                 }
                 catch
@@ -318,8 +324,8 @@ public static class ForeverGeometryBatchRunner
                 if (priorEmptyResult.Disposition == NavmeshTileBakeDisposition.NoWalkablePolygons &&
                     priorEmptyResult.PolygonCount == 0 && priorEmptyResult.MeshData is null)
                 {
-                    reusedTiles++;
-                    continue;
+                    System.Threading.Interlocked.Increment(ref reusedTiles);
+                    return;
                 }
             }
 
@@ -399,7 +405,7 @@ public static class ForeverGeometryBatchRunner
                 state.UpdatedUtc = DateTimeOffset.UtcNow;
                 SaveState(statePath, state);
             }
-        }
+        });
 
         if (state.TileTasks.Any(static task => task.Status is not ("succeeded" or "empty")))
         {
@@ -1297,6 +1303,10 @@ public static class ForeverGeometryBatchRunner
         ArgumentException.ThrowIfNullOrWhiteSpace(request.OutputDirectory);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.DnmOutputDirectory);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Continent);
+        if (request.Workers is < 1 or > 16)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request), "Batch workers must be between 1 and 16.");
+        }
         if (!float.IsFinite(request.AgentRadius) || request.AgentRadius < 0 ||
             !float.IsFinite(request.AgentMaxClimb) || request.AgentMaxClimb < 0 ||
             !float.IsFinite(request.PaddingYards) || request.PaddingYards < 0 ||
@@ -1632,8 +1642,16 @@ public static class ForeverGeometryBatchRunner
 
     private static void SaveState(string path, BatchState state)
     {
-        DateTimeOffset now = DateTimeOffset.UtcNow;
         string fullPath = Path.GetFullPath(path);
+        lock (StateSaveLocks.GetOrAdd(fullPath, static _ => new object()))
+        {
+            SaveStateLocked(fullPath, state);
+        }
+    }
+
+    private static void SaveStateLocked(string fullPath, BatchState state)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
         bool terminal = state.Status is "failed" or "succeeded";
         if (!terminal && LastStateSaveUtc.TryGetValue(fullPath, out DateTimeOffset lastSave) &&
             now - lastSave < StateCheckpointInterval)
@@ -1642,7 +1660,7 @@ public static class ForeverGeometryBatchRunner
         }
 
         state.UpdatedUtc = now;
-        string temporary = path + ".partial";
+        string temporary = fullPath + ".partial";
         string serialized = JsonSerializer.Serialize(state, JsonOptions);
         Exception? lastError = null;
         int[] delaysMilliseconds = [0, 100, 250, 500, 1000];

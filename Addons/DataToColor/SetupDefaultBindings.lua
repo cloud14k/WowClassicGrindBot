@@ -310,6 +310,17 @@ local function TryBind(key, command)
   return true
 end
 
+-- Remove a stale key from a command without disturbing a different binding
+-- the player may have assigned to that key.
+local function UnbindIfBound(key, command)
+  if not IsAlreadyBound(key, command) then
+    return false
+  end
+
+  SetBinding(key)
+  return true
+end
+
 local function FinalizeBindingSetup(wasChanged, bindingType)
   if wasChanged then
     local bindingSet = GetCurrentBindingSet()
@@ -319,6 +330,25 @@ local function FinalizeBindingSetup(wasChanged, bindingType)
   end
 
   DataToColor:CheckBindingChanges()
+end
+
+-- Apply the assist-target migration on its own so users do not need to rerun
+-- the full bot binding setup and overwrite unrelated key bindings.
+function DataToColor:SetAssistTargetBinding(deferFinalize)
+  if InCombatLockdown and InCombatLockdown() then
+    DataToColor:Print("Can't apply bindings in combat.")
+    return false
+  end
+
+  local wasChanged = UnbindIfBound("F", "ASSISTTARGET")
+  wasChanged = TryBind("CTRL-F", "ASSISTTARGET") or wasChanged
+
+  if deferFinalize then
+    return wasChanged
+  end
+
+  FinalizeBindingSetup(wasChanged, "Assist target")
+  return wasChanged
 end
 
 -- These fixed bindings mirror KeyBindingDefaults.Bindings in Core.
@@ -412,7 +442,7 @@ function DataToColor:SetEssentialBindings(deferFinalize)
   -- ===== Targeting / interaction =====
   wasChanged = TryBind("TAB", "TARGETNEARESTENEMY") or wasChanged
   wasChanged = TryBind("G",   "TARGETLASTTARGET") or wasChanged
-  wasChanged = TryBind("F",   "ASSISTTARGET") or wasChanged
+  wasChanged = DataToColor:SetAssistTargetBinding(true) or wasChanged
 
   -- Interact keys (not present in every era / rules differ by client)
   wasChanged = TryBind("ALT-HOME", "INTERACTTARGET") or wasChanged

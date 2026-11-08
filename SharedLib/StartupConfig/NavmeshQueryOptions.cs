@@ -1,3 +1,6 @@
+using System;
+using System.Collections.Generic;
+
 namespace SharedLib;
 
 /// <summary>
@@ -16,6 +19,13 @@ public sealed class NavmeshQueryOptions
     /// currently running client's exact build.
     /// </summary>
     public int? ForeverCacheBuildOverride { get; set; }
+
+    /// <summary>
+    /// Optional per-continent build pins. These take precedence over the global
+    /// override, allowing a newly available continent to use the active client
+    /// build while retaining validated older caches for other continents.
+    /// </summary>
+    public Dictionary<string, int> ForeverCacheBuildOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Explicit local pilot opt-in. The operator pins a verified regional

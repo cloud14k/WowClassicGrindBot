@@ -193,7 +193,8 @@ internal static class Program
             OptionalBatchFloat(values, "--padding-yards", PPather.Navmesh.TileGeometryExtractor.PaddingYd),
             values.ContainsKey("--min-world-z") ? OptionalBatchFloat(values, "--min-world-z", 0) : null,
             values.ContainsKey("--resume"),
-            adtList);
+            adtList,
+            OptionalBatchInt(values, "--workers", 1));
         ForeverGeometryBatchResult result = ForeverGeometryBatchRunner.Run(request);
         Console.WriteLine(JsonSerializer.Serialize(new { status = "PASS", batch = result }, JsonOptions));
         return result.FailedTaskCount == 0 ? 0 : 2;
@@ -205,7 +206,7 @@ internal static class Program
         {
             "--state", "--map", "--adt-range", "--adt-list", "--input-dir", "--output-dir", "--dnm-output",
             "--continent", "--tile", "--agent-radius", "--agent-climb", "--walkable-slope",
-            "--padding-yards", "--min-world-z", "--client-root", "--tool-directory", "--locale",
+            "--padding-yards", "--min-world-z", "--client-root", "--tool-directory", "--locale", "--workers",
         };
         if (allowResume) allowed.Add("--resume");
         Dictionary<string, List<string>> values = new(StringComparer.OrdinalIgnoreCase);
@@ -244,6 +245,17 @@ internal static class Program
                 CultureInfo.InvariantCulture, out float value))
         {
             throw new ArgumentException($"Batch option '{name}' must be a single invariant-culture number.");
+        }
+        return value;
+    }
+
+    private static int OptionalBatchInt(Dictionary<string, List<string>> values, string name, int fallback)
+    {
+        if (!values.TryGetValue(name, out List<string>? entries)) return fallback;
+        if (entries.Count != 1 || !int.TryParse(entries[0], NumberStyles.None,
+                CultureInfo.InvariantCulture, out int value))
+        {
+            throw new ArgumentException($"Batch option '{name}' must be a single positive integer.");
         }
         return value;
     }

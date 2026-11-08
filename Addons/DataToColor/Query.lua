@@ -615,17 +615,54 @@ function DataToColor:PopulateSpellInRangeNames()
 end
 
 local function IsUnitInSpellRange(spellIdentifier, spellName, unit)
-    if C_Spell_IsSpellInRange and spellIdentifier then
-        local inRange = C_Spell_IsSpellInRange(spellIdentifier, unit)
-        if issecretvalue and issecretvalue(inRange) then
-            return false
+    local function checkModern(identifier)
+        if not (C_Spell_IsSpellInRange and identifier) then
+            return nil, false
         end
-        if inRange ~= nil then
-            return inRange == true or inRange == 1
+
+        -- Modern clients may reject stale/unavailable spell IDs without
+        -- throwing. Keep that distinct from a real out-of-range result so we
+        -- can retry with the localized name resolved from the current spellbook.
+        local ok, inRange = pcall(C_Spell_IsSpellInRange, identifier, unit)
+        if not ok then
+            return nil, false
+        end
+        if issecretvalue and issecretvalue(inRange) then
+            return nil, false
+        end
+        if inRange == true or inRange == 1 then
+            return true, true
+        end
+        if inRange == false or inRange == 0 then
+            return false, true
+        end
+        return nil, false
+    end
+
+    local inRange, valid = checkModern(spellIdentifier)
+    if valid then
+        return inRange
+    end
+
+    -- Some client builds resolve the spell name even when an ID from a stale
+    -- spellbook/icon mapping is not accepted. The old global API is absent in
+    -- current clients, so try the modern API with the localized name first.
+    if spellName and spellName ~= spellIdentifier then
+        inRange, valid = checkModern(spellName)
+        if valid then
+            return inRange
         end
     end
-    return IsSpellInRange ~= nil and spellName ~= nil and
-        IsSpellInRange(spellName, unit) == 1
+
+    if IsSpellInRange and spellName then
+        local ok, legacyRange = pcall(IsSpellInRange, spellName, unit)
+        if ok and not (issecretvalue and issecretvalue(legacyRange)) then
+            return legacyRange == 1 or legacyRange == true
+        end
+    end
+
+
+    return false
 end
 
 function DataToColor:InvalidatePetNameCache()

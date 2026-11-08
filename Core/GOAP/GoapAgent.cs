@@ -29,6 +29,7 @@ public sealed partial class GoapAgent : IDisposable
     // logs every transition; the full report is rate limited so an oscillating
     // state cannot flood the file users attach to issues.
     private const double NO_PLAN_REPORT_INTERVAL_MS = 1000;
+    private const double KILL_CREDIT_DEDUPLICATION_WINDOW_MS = 5000;
 
     private readonly ILogger logger;
     private readonly ILogger globalLogger;
@@ -57,7 +58,7 @@ public sealed partial class GoapAgent : IDisposable
     private AiController AI => aiController ??= services.GetRequiredService<AiController>();
     private CancellationTokenSource? aiRequest;
     private readonly List<CancellationTokenSource> aiRequests = new();
-    private readonly HashSet<int> handledKillGuids = [];
+    private readonly Dictionary<int, long> handledKillGuids = [];
 
     private readonly Thread goapThread;
     private readonly CancellationTokenSource<GoapAgent> cts;
@@ -83,6 +84,7 @@ public sealed partial class GoapAgent : IDisposable
     private float lastCorpseDistance;
     private bool hasLastCorpseTarget;
     private bool lastCorpseTargetWasHandledByCombat;
+    private int lastMissingDeathSignalLoggedGuid;
     private bool currentGoalEntered;
 
     private volatile bool active;
@@ -628,13 +630,30 @@ public sealed partial class GoapAgent : IDisposable
             }
         }
 
+        if (!hasTarget && lastCorpseTargetWasHandledByCombat && lastCorpseTargetGuid > 0 &&
+            !WasKillCreditHandledRecently(lastCorpseTargetGuid) &&
+            !combatLog.RecentlyDead.Contains(lastCorpseTargetGuid) &&
+            lastMissingDeathSignalLoggedGuid != lastCorpseTargetGuid)
+        {
+            lastMissingDeathSignalLoggedGuid = lastCorpseTargetGuid;
+            logger.LogWarning(
+                "Combat target disappeared without a death record TargetGuid={TargetGuid} DeadGuidCell66={DeadGuid} RecentlyDead={RecentlyDead} DamageDone={DamageDone} DamageTaken={DamageTaken} ToPull={ToPull} PlayerOrPetCombat={PlayerOrPetCombat}",
+                lastCorpseTargetGuid,
+                combatLog.DeadGuid.Value,
+                combatLog.RecentlyDead.Contains(lastCorpseTargetGuid),
+                combatLog.DamageDone.Contains(lastCorpseTargetGuid),
+                combatLog.DamageTaken.Contains(lastCorpseTargetGuid),
+                combatLog.ToPull.Contains(lastCorpseTargetGuid),
+                combatLog.PlayerOrPetCombat());
+        }
+
         // Some clients expose the selected unit becoming dead and record it in
         // RecentlyDead, but omit the one-frame kill-credit queue value. CombatGoal
         // may clear the target before the next tick, so use our last combat target
         // snapshot to complete the corpse transition and start the normal loot plan.
         if (lastCorpseTargetWasHandledByCombat && lastCorpseTargetGuid > 0 &&
             combatLog.RecentlyDead.Contains(lastCorpseTargetGuid) &&
-            !handledKillGuids.Contains(lastCorpseTargetGuid))
+            !WasKillCreditHandledRecently(lastCorpseTargetGuid))
         {
             logger.LogWarning(
                 "Tracked combat target is in RecentlyDead without a kill-credit event; registering corpse fallback TargetGuid={TargetGuid}",
@@ -727,6 +746,9 @@ public sealed partial class GoapAgent : IDisposable
 
     private void OnTargetDeathObserved(int deadGuid)
     {
+        if (WasKillCreditHandledRecently(deadGuid))
+            return;
+
         bool isTrackedCombatTarget = deadGuid == lastCorpseTargetGuid &&
             (lastCorpseTargetWasHandledByCombat || CurrentGoal is CombatGoal);
         if (!isTrackedCombatTarget)
@@ -740,8 +762,19 @@ public sealed partial class GoapAgent : IDisposable
 
     private void HandleKillCredit(int deadGuid)
     {
-        if (deadGuid <= 0 || !handledKillGuids.Add(deadGuid))
+        if (deadGuid <= 0 || WasKillCreditHandledRecently(deadGuid))
             return;
+
+        long now = GetTimestamp();
+        handledKillGuids[deadGuid] = now;
+        if (handledKillGuids.Count > 256)
+        {
+            foreach ((int guid, long timestamp) in handledKillGuids.ToArray())
+            {
+                if (GetElapsedTime(timestamp, now).TotalMilliseconds >= KILL_CREDIT_DEDUPLICATION_WINDOW_MS)
+                    handledKillGuids.Remove(guid);
+            }
+        }
 
         if (deadGuid == lastCorpseTargetGuid)
             lastCorpseTargetWasHandledByCombat = false;
@@ -792,6 +825,18 @@ public sealed partial class GoapAgent : IDisposable
             int damageTakenCount = combatLog.DamageTakenCount();
             LogActiveKillDetected(logger, SessionStat.Kills, State.LastCombatKillCount, damageTakenCount);
         }
+    }
+
+    private bool WasKillCreditHandledRecently(int guid)
+    {
+        if (!handledKillGuids.TryGetValue(guid, out long timestamp))
+            return false;
+
+        if (GetElapsedTime(timestamp).TotalMilliseconds < KILL_CREDIT_DEDUPLICATION_WINDOW_MS)
+            return true;
+
+        handledKillGuids.Remove(guid);
+        return false;
     }
 
     public void PlayerDied()

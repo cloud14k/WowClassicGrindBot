@@ -226,8 +226,22 @@ public sealed class CombatGoal : GoapGoal, IGoapEventListener
         {
             if (playerReader.IsCasting() || bits.Any_AutoAttack())
                 input.PressStopAttack();
-            input.PressClearTarget();
-            wait.Update();
+
+            // Keep a confirmed dead target selected for LootGoal. Clearing it
+            // here forces LootGoal to reconstruct the corpse through TargetLastTarget,
+            // which is only a toggle and can fail when another action changed the
+            // previous-target slot during combat teardown.
+            if (!bits.Target_Dead())
+            {
+                input.PressClearTarget();
+                wait.Update();
+            }
+            else
+            {
+                logger.LogInformation(
+                    "Keeping dead target {TargetGuid} selected for looting",
+                    playerReader.TargetGuid);
+            }
         }
 
         if (!selectedTargetOnly && !bits.Target_Alive() &&

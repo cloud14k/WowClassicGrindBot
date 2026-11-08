@@ -758,7 +758,7 @@ On first run (or if essential bindings are missing), the addon will automaticall
 | ---- | ---- | ---- |
 | Target Nearest Enemy | `Tab` | Primary method for finding and engaging enemies |
 | Target Last Target | `G` | Re-targets last killed mob for looting |
-| Assist Target | `F` | Targets your target's target (useful for assist mode) |
+| Assist Target | `Ctrl+F` | Targets your target's target (useful for assist mode) |
 | Target Pet | `NumpadMultiply` | Required for pet class healing/buffing pet |
 | Pet Attack | `NumpadMinus` | Commands pet to attack current target |
 | Interact With Target | `Alt-Home` | Opens loot windows, talks to NPCs, interacts with objects |
@@ -1000,7 +1000,7 @@ The class configuration controls all aspects of bot behavior. Here's why each se
 | `"ClearTarget.Key"` | Key to clear current target. Supports modifiers. | true | `"Alt-Insert"` |
 | `"StopAttack.Key"` | Key to stop attack. Supports modifiers. | true | `"Alt-Delete"` |
 | `"TargetNearestTarget.Key"` | Key to target nearest enemy | true | `"Tab"` |
-| `"TargetTargetOfTarget.Key"` | Key to target - target of target | true | `"F"` |
+| `"TargetTargetOfTarget.Key"` | Key to target - target of target | true | `"Ctrl-F"` |
 | `"TargetPet.Key"` | Key to target pet | true | `"Multiply"` |
 | `"PetAttack.Key"` | Key to send pet to attack | true | `"Subtract"` |
 | `"TargetFocus.Key"` | Key to target focus (TBC+) or party member 1 (Vanilla). Supports modifiers. | true | `"Alt-PageUp"` |

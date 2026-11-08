@@ -19,6 +19,21 @@ public sealed class CreatureDB
     {
         string path = Join(dataConfig.ExpDbc, "creatures.json");
 
+        // Forever uses the vanilla creature set, but its client data directory
+        // does not ship a generated creatures.json. Reuse the standard-era
+        // creature metadata so skinning and other NPC enrichment still work.
+        if (!System.IO.File.Exists(path) && dataConfig.Exp.Equals("forever", StringComparison.OrdinalIgnoreCase))
+        {
+            string vanillaCreaturePath = Join(dataConfig.Root, "dbc", "som", "creatures.json");
+            if (System.IO.File.Exists(vanillaCreaturePath))
+            {
+                logger.LogInformation(
+                    "Creature metadata missing for {Client}; using vanilla-compatible data from {Path}",
+                    dataConfig.Exp, vanillaCreaturePath);
+                path = vanillaCreaturePath;
+            }
+        }
+
         // Degrade rather than throw, matching TalentDB's LoadJsonSafe. This data is
         // optional enrichment - names for creature ids - and it is generated per client
         // from an emulator world database, so a newly supported client legitimately has

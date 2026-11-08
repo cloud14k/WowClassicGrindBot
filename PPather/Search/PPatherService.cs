@@ -1001,7 +1001,7 @@ public sealed class PPatherService : IDisposable
         string hash;
         if (era == "forever")
         {
-            int cacheBuild = ResolveForeverCacheBuild();
+            int cacheBuild = ResolveForeverCacheBuild(continent);
             ForeverNavmeshBakeProfile profile = ForeverNavmeshBakeProfile.Create(continent,
                 dataConfig.ClientProduct, cacheBuild, bakeOptions);
             hash = profile.SettingsHash;
@@ -1018,10 +1018,12 @@ public sealed class PPatherService : IDisposable
         return System.IO.Path.Join(dataConfig.Navmesh, continent, hash);
     }
 
-    private int ResolveForeverCacheBuild()
+    private int ResolveForeverCacheBuild(string continent)
     {
         int clientBuild = dataConfig.ClientBuild ?? 0;
-        int cacheBuild = queryOptions.ForeverCacheBuildOverride ?? clientBuild;
+        int cacheBuild = queryOptions.ForeverCacheBuildOverrides.TryGetValue(continent, out int continentBuild)
+            ? continentBuild
+            : queryOptions.ForeverCacheBuildOverride ?? clientBuild;
         if (cacheBuild <= 0 || clientBuild <= 0 || cacheBuild > clientBuild)
         {
             throw new InvalidOperationException(
@@ -1053,7 +1055,7 @@ public sealed class PPatherService : IDisposable
             throw new InvalidOperationException($"Forever navmesh cache requires an integer MapID, received {expectedMapId}.");
         }
 
-        int cacheBuild = ResolveForeverCacheBuild();
+        int cacheBuild = ResolveForeverCacheBuild(continent);
         ForeverNavmeshBakeProfile profile = ForeverNavmeshBakeProfile.Create(continent,
             dataConfig.ClientProduct, cacheBuild, bakeOptions);
         if (queryOptions.ForeverRegion is { } region)
@@ -1349,6 +1351,18 @@ public sealed class PPatherService : IDisposable
         return ContinentDB.IdToName.TryGetValue(mapId, out string continent)
             ? GetQueryNavmesh(continent, mapId)
             : null;
+    }
+
+    /// <summary>Explains which cache a map query needs when no query mesh is available.</summary>
+    public string DescribeMissingQueryNavmesh(float mapId)
+    {
+        if (!ContinentDB.IdToName.TryGetValue(mapId, out string continent))
+        {
+            return $"当前地图 ID {mapId} 不属于已支持的大洲，无法加载漫游导航网格。";
+        }
+
+        string cacheDir = NavmeshCacheDir(continent);
+        return $"当前地图（{continent}, MapID {mapId}）没有可用的导航网格。预期缓存目录：{cacheDir}。请安装或生成与当前客户端版本匹配的 {continent} 导航网格后重试。";
     }
 
     /// <summary>

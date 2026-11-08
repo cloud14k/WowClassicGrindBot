@@ -471,11 +471,17 @@ DataToColor.KillEventDiag = {
     lastDeathSubEvent = "none",
     lastDeathGUID = "none",
     lastDeathEligible = false,
+    lastDeathUsedCachedGuid = false,
     targetDiedRegistered = false,
     targetDeaths = 0,
+    targetPollDeaths = 0,
     targetDeathsCredited = 0,
     targetDeathsIgnored = 0,
     lastTargetDeathGUID = "none",
+    lastQueuedGuid = 0,
+    lastPixel66Guid = 0,
+    pixel66Emits = 0,
+    lastPixel66Tick = 0,
 }
 
 
@@ -914,6 +920,18 @@ end
 function DataToColor:OnPlayerTargetChanged(event)
     DataToColor.targetChanged = true
 
+    local target = DataToColor.C.unitTarget
+    local targetGUID = UnitGUID(target)
+    if targetGUID then
+        DataToColor.lastObservedTargetGUID = targetGUID
+        DataToColor.lastObservedTargetTapDenied = DataToColor:UnitIsTapDenied(target) or false
+        DataToColor.lastPolledDeathGUID = nil
+        if not UnitIsDeadOrGhost(target) and
+            DataToColor.lastHandledTargetDeathGUID == targetGUID then
+            DataToColor.lastHandledTargetDeathGUID = nil
+        end
+    end
+
     -- Push target name via unified TextQueue (only for players, NPCs use CreatureDB)
     if UnitIsPlayer(DataToColor.C.unitTarget) then
         local targetName = UnitName(DataToColor.C.unitTarget)
@@ -934,16 +952,42 @@ function DataToColor:OnPlayerTargetChanged(event)
     end
 end
 
--- The Forever client restricts addon combat-log delivery. PLAYER_TARGET_DIED
--- is an independent signal for the player's current target and is available on
--- its 1.60.1 client. It has no payload, so use the target GUID while the dead
--- unit is still selected.
+-- PLAYER_TARGET_DIED is registered as a supplemental signal, but runtime
+-- diagnostics show that Forever does not dispatch it reliably. The BitCache
+-- also polls target death every frame and calls HandleTargetDeath directly.
 function DataToColor:OnPlayerTargetDied(event)
     local diag = DataToColor.KillEventDiag
     diag.targetDeaths = diag.targetDeaths + 1
 
     local target = DataToColor.C.unitTarget
     local targetGUID = UnitGUID(target)
+    local usedCachedGUID = false
+    if not targetGUID then
+        targetGUID = DataToColor.lastObservedTargetGUID
+        usedCachedGUID = targetGUID ~= nil
+    end
+    local tapDenied
+    if usedCachedGUID then
+        tapDenied = DataToColor.lastObservedTargetTapDenied
+    else
+        tapDenied = DataToColor:UnitIsTapDenied(target)
+    end
+    DataToColor:HandleTargetDeath(targetGUID, tapDenied, usedCachedGUID, false)
+end
+
+-- The Forever client registers PLAYER_TARGET_DIED but does not dispatch it
+-- reliably. BitCache also calls this when its per-frame target poll sees the
+-- selected NPC transition to dead, before the client clears the target.
+function DataToColor:HandleTargetDeath(targetGUID, tapDenied, usedCachedGUID, fromPoll)
+    local diag = DataToColor.KillEventDiag
+    if fromPoll then
+        if not targetGUID or targetGUID == DataToColor.lastPolledDeathGUID then
+            return
+        end
+        diag.targetPollDeaths = diag.targetPollDeaths + 1
+        DataToColor.lastPolledDeathGUID = targetGUID
+    end
+    diag.lastDeathUsedCachedGuid = usedCachedGUID or false
     diag.lastTargetDeathGUID = targetGUID or "none"
     if not targetGUID or targetGUID == DataToColor.lastHandledTargetDeathGUID then
         diag.targetDeathsIgnored = diag.targetDeathsIgnored + 1
@@ -958,7 +1002,7 @@ function DataToColor:OnPlayerTargetDied(event)
     end
 
     -- A denied tap means another player owns the kill.
-    if DataToColor:UnitIsTapDenied(target) then
+    if tapDenied then
         diag.targetDeathsIgnored = diag.targetDeathsIgnored + 1
         return
     end
@@ -970,7 +1014,12 @@ function DataToColor:OnPlayerTargetDied(event)
     end
 
     DataToColor.lastHandledTargetDeathGUID = targetGUID
+    if DataToColor.lastObservedTargetGUID == targetGUID then
+        DataToColor.lastObservedTargetGUID = nil
+        DataToColor.lastObservedTargetTapDenied = false
+    end
     DataToColor.CombatCreatureDiedQueue:push(guid)
+    diag.lastQueuedGuid = guid
     DataToColor.lastLoot = DataToColor.C.Loot.Corpse
     DataToColor.sessionKillCount = DataToColor.sessionKillCount + 1
     DataToColor.eligibleKillCredit[targetGUID] = nil
@@ -1310,6 +1359,14 @@ function DataToColor:OnUnitHealth_BitCache(event, unit)
     if not DataToColor.BitCache or not DataToColor.BitCache.bits1 then return end
     if unit == "target" then
         DataToColor.BitCache.bits1.targetIsDead = UnitIsDead(unit) or false
+        local targetGUID = UnitGUID(unit)
+        if targetGUID then
+            DataToColor.lastObservedTargetGUID = targetGUID
+            DataToColor.lastObservedTargetTapDenied = DataToColor:UnitIsTapDenied(unit) or false
+            if UnitIsDeadOrGhost(unit) and DataToColor.HandleTargetDeath then
+                DataToColor:HandleTargetDeath(targetGUID, DataToColor.lastObservedTargetTapDenied, false, true)
+            end
+        end
     elseif unit == "pet" then
         DataToColor.BitCache.updatePet()
     end

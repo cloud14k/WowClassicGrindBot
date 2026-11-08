@@ -1,4 +1,5 @@
 using Core;
+using Frontend.Services;
 
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -13,13 +14,16 @@ using WinAPI;
 namespace BlazorServer;
 
 /// <summary>
-/// Owns the process-wide Ctrl+F1 hotkey. RegisterHotKey delivers WM_HOTKEY to
-/// the registering thread, so this service keeps a small dedicated message loop
-/// instead of depending on the browser having focus.
+/// Owns the process-wide Ctrl+F1 hotkey and the page-scoped F4 behavior test
+/// hotkey. RegisterHotKey delivers WM_HOTKEY to the registering thread, so this
+/// service keeps a small dedicated message loop instead of depending on browser focus.
 /// </summary>
-public sealed class GlobalBotHotkeyService : IHostedService, IDisposable
+public sealed class GlobalBotHotkeyService : IHostedService, IBehaviorTestHotkey, IDisposable
 {
     private const int HotkeyId = 0x4553;
+    private const int BehaviorTestHotkeyId = 0x4554;
+    private const uint ActivateBehaviorTestHotkeyMessage = NativeMethods.WM_APP + 1;
+    private const uint DeactivateBehaviorTestHotkeyMessage = NativeMethods.WM_APP + 2;
 
     private readonly IBotController botController;
     private readonly ILogger<GlobalBotHotkeyService> logger;
@@ -27,8 +31,27 @@ public sealed class GlobalBotHotkeyService : IHostedService, IDisposable
 
     private Thread? thread;
     private uint threadId;
+    private int activeBehaviorTestPages;
     private bool registered;
+    private bool behaviorTestHotkeyRegistered;
     private bool disposed;
+
+    public event Action? Pressed;
+
+    public void Activate()
+    {
+        if (Interlocked.Increment(ref activeBehaviorTestPages) == 1)
+            PostHotkeyControlMessage(ActivateBehaviorTestHotkeyMessage);
+    }
+
+    public void Deactivate()
+    {
+        var activePages = Interlocked.Decrement(ref activeBehaviorTestPages);
+        if (activePages == 0)
+            PostHotkeyControlMessage(DeactivateBehaviorTestHotkeyMessage);
+        else if (activePages < 0)
+            Interlocked.Exchange(ref activeBehaviorTestPages, 0);
+    }
 
     public GlobalBotHotkeyService(
         IBotController botController,
@@ -99,16 +122,16 @@ public sealed class GlobalBotHotkeyService : IHostedService, IDisposable
                 NativeMethods.MOD_CONTROL,
                 NativeMethods.VK_F1);
 
-            if (!registered)
+            if (registered)
+            {
+                logger.LogInformation("Global bot hotkey registered: Ctrl+F1.");
+            }
+            else
             {
                 int error = Marshal.GetLastWin32Error();
-                logger.LogWarning(
-                    "Unable to register global Ctrl+F1 bot hotkey. Win32 error: {Error}.",
-                    error);
-                return;
+                logger.LogWarning("Unable to register global Ctrl+F1 bot hotkey. Win32 error: {Error}.", error);
             }
 
-            logger.LogInformation("Global bot hotkey registered: Ctrl+F1.");
         }
         catch (Exception ex)
         {
@@ -128,29 +151,85 @@ public sealed class GlobalBotHotkeyService : IHostedService, IDisposable
                        0,
                        0) > 0)
             {
-                if (message.message != NativeMethods.WM_HOTKEY ||
-                    message.wParam != (nuint)HotkeyId)
+                if (message.message == ActivateBehaviorTestHotkeyMessage)
                 {
+                    RegisterBehaviorTestHotkey();
                     continue;
                 }
-
-                try
+                if (message.message == DeactivateBehaviorTestHotkeyMessage)
                 {
-                    botController.ToggleBotStatus();
+                    UnregisterBehaviorTestHotkey();
+                    continue;
                 }
-                catch (Exception ex)
+                if (message.message != NativeMethods.WM_HOTKEY)
+                    continue;
+
+                if (message.wParam == (nuint)HotkeyId)
                 {
-                    logger.LogError(ex, "Global Ctrl+F1 bot toggle failed.");
+                    try
+                    {
+                        botController.ToggleBotStatus();
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogError(ex, "Global Ctrl+F1 bot toggle failed.");
+                    }
+                }
+                else if (message.wParam == (nuint)BehaviorTestHotkeyId)
+                {
+                    try
+                    {
+                        Pressed?.Invoke();
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogError(ex, "Global F4 behavior test hotkey failed.");
+                    }
                 }
             }
         }
         finally
         {
+            UnregisterBehaviorTestHotkey();
             if (registered)
             {
                 NativeMethods.UnregisterHotKey(nint.Zero, HotkeyId);
                 registered = false;
             }
+
+            if (behaviorTestHotkeyRegistered)
+            {
+                NativeMethods.UnregisterHotKey(nint.Zero, BehaviorTestHotkeyId);
+                behaviorTestHotkeyRegistered = false;
+            }
         }
+    }
+
+    private void RegisterBehaviorTestHotkey()
+    {
+        if (behaviorTestHotkeyRegistered || !OperatingSystem.IsWindows())
+            return;
+
+        behaviorTestHotkeyRegistered = NativeMethods.RegisterHotKey(
+            nint.Zero, BehaviorTestHotkeyId, NativeMethods.MOD_NOREPEAT, NativeMethods.VK_F4);
+        if (behaviorTestHotkeyRegistered)
+            logger.LogInformation("Global behavior test hotkey registered: F4.");
+        else
+            logger.LogWarning("Unable to register global F4 behavior test hotkey. Win32 error: {Error}.", Marshal.GetLastWin32Error());
+    }
+
+    private void UnregisterBehaviorTestHotkey()
+    {
+        if (!behaviorTestHotkeyRegistered)
+            return;
+
+        NativeMethods.UnregisterHotKey(nint.Zero, BehaviorTestHotkeyId);
+        behaviorTestHotkeyRegistered = false;
+    }
+
+    private void PostHotkeyControlMessage(uint message)
+    {
+        if (threadId == 0 || !NativeMethods.PostThreadMessage(threadId, message, 0, nint.Zero))
+            logger.LogWarning("Unable to update F4 hotkey registration. Win32 error: {Error}.", Marshal.GetLastWin32Error());
     }
 }

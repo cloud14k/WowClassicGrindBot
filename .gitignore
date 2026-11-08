@@ -343,3 +343,6 @@ CoreTests/routegen-out/
 
 # Local movement calibration profiles
 /BaoServer/moveto-*.json
+
+# Local Playwright MCP screenshots, snapshots, and console logs
+.playwright-mcp/
