@@ -37,6 +37,7 @@ public sealed partial class FrameConfigurator : IDisposable
 
     private const int MAX_HEIGHT = 25; // this one just arbitrary number for sanity check
     private const int INTERVAL = 500;
+    private const int CAPTURE_POLL_INTERVAL_MS = 50;
     private const int CONFIG_MODE_TIMEOUT_MS = 5000;
 
     private readonly ILogger<FrameConfigurator> logger;
@@ -64,6 +65,8 @@ public sealed partial class FrameConfigurator : IDisposable
     private Rectangle screenRect = Rectangle.Empty;
     private Size size = Size.Empty;
     private long configWaitStarted;
+    private bool requestedConfigMode;
+    private readonly object calibrationSync = new();
 
     public event Action? OnUpdate;
 
@@ -75,8 +78,12 @@ public sealed partial class FrameConfigurator : IDisposable
         this.logger = logger;
         this.wait = wait;
         this.process = process;
-        this.reader = reader;
         this.screen = screen;
+        // Configuration mode gives general addon readers a zero-filled
+        // NullAddonDataProvider until frame setup completes. FrameConfigurator
+        // must still read the pixels it just mapped, so prefer the live screen
+        // provider when the screen implements it.
+        this.reader = screen as IAddonDataProvider ?? reader;
         this.input = input;
         this.addonConfigurator = addonConfigurator;
         this.command = command;
@@ -89,19 +96,26 @@ public sealed partial class FrameConfigurator : IDisposable
 
     private void ManualConfigThread()
     {
+        bool wasEnabled = screen.Enabled;
         screen.Enabled = true;
-
-        while (!cts.Token.IsCancellationRequested)
+        try
         {
-            DoConfig(false);
+            while (!cts.Token.IsCancellationRequested)
+            {
+                DoConfig(false);
 
-            OnUpdate?.Invoke();
-            cts.Token.WaitHandle.WaitOne(INTERVAL);
-            wait.Update();
+                OnUpdate?.Invoke();
+                cts.Token.WaitHandle.WaitOne(INTERVAL);
+            }
         }
-        screenshotThread = null;
-
-        screen.Enabled = false;
+        finally
+        {
+            lock (calibrationSync)
+            {
+                screen.Enabled = wasEnabled;
+                screenshotThread = null;
+            }
+        }
     }
 
     private bool DoConfig(bool auto)
@@ -195,7 +209,6 @@ public sealed partial class FrameConfigurator : IDisposable
                 break;
             case Stage.WaitEnterConfigMode:
                 {
-                    wait.Update();
                     DataFrameMeta temp = GetDataFrameMeta();
                     if (DataFrameMeta == DataFrameMeta.Empty && temp != DataFrameMeta.Empty)
                     {
@@ -208,7 +221,9 @@ public sealed partial class FrameConfigurator : IDisposable
                     {
                         if (System.Diagnostics.Stopwatch.GetElapsedTime(configWaitStarted).TotalMilliseconds >= CONFIG_MODE_TIMEOUT_MS)
                         {
-                            logger.LogError("Timeout waiting for config mode!");
+                            logger.LogError(
+                                "No addon configuration marker found in the WoW capture after {Timeout} ms. Check that /{Command} on displays the setup colours.",
+                                CONFIG_MODE_TIMEOUT_MS, addonConfigurator.Config.Command);
                             stage = Stage.Reset;
                             if (auto) return false;
                         }
@@ -234,41 +249,32 @@ public sealed partial class FrameConfigurator : IDisposable
                 }
                 break;
             case Stage.CreateDataFrames:
-
-                // The physical WGC coordinates can be larger than the logical
-                // size encoded by the addon because of WoW UI scaling. Keep a
-                // generous top-left scan region so every setup-mode colour is
-                // available to FrameConfig.CreateFrames.
-                int scanWidth = Math.Min(screenRect.Width, Math.Max(size.Width + 256, 512));
-                int scanHeight = Math.Min(screenRect.Height, Math.Max(size.Height + 64, 128));
-                Size addonSize = new(scanWidth, scanHeight);
-                var cropped = screen.ScreenImage.Clone(cropSize);
-                void cropSize(IImageProcessingContext x)
                 {
-                    x.Crop(addonSize.Width, addonSize.Height);
-                }
+                    // WoW UI scaling can make physical pixels larger than the
+                    // logical size encoded by the addon.
+                    int scanWidth = Math.Min(screenRect.Width, Math.Max(size.Width + 256, 512));
+                    int scanHeight = Math.Min(screenRect.Height, Math.Max(size.Height + 64, 128));
+                    using var cropped = screen.ScreenImage.Clone(x => x.Crop(scanWidth, scanHeight));
 
-                if (!auto)
-                {
-                    ImageBase64 = cropped.ToBase64String(JpegFormat.Instance);
-                }
+                    if (!auto)
+                        ImageBase64 = cropped.ToBase64String(JpegFormat.Instance);
 
-                DataFrames = FrameConfig.CreateFrames(DataFrameMeta, cropped);
-                Probe = ProbeLayout.TryLocate(screen.ScreenImage, out ProbeLayout layout) ? layout : null;
-                if (DataFrames.Length == DataFrameMeta.Count)
-                {
-                    stage++;
-                }
-                else
-                {
-                    logger.LogWarning("DataFrameMeta and FrameConfig dosen't match Frames: ({FrameCount}) != Meta: ({MetaCount})", DataFrames.Length, DataFrameMeta.Count);
-                    stage = Stage.Reset;
+                    DataFrames = FrameConfig.CreateFrames(DataFrameMeta, cropped);
+                    Probe = ProbeLayout.TryLocate(screen.ScreenImage, out ProbeLayout layout) ? layout : null;
+                    if (DataFrames.Length == DataFrameMeta.Count)
+                    {
+                        stage++;
+                    }
+                    else
+                    {
+                        logger.LogWarning("DataFrameMeta and FrameConfig dosen't match Frames: ({FrameCount}) != Meta: ({MetaCount})", DataFrames.Length, DataFrameMeta.Count);
+                        stage = Stage.Reset;
 
-                    if (auto)
-                        return false;
+                        if (auto)
+                            return false;
+                    }
+                    break;
                 }
-
-                break;
             case Stage.ReturnNormalMode:
                 if (auto)
                 {
@@ -292,7 +298,6 @@ public sealed partial class FrameConfigurator : IDisposable
                 break;
             case Stage.WaitReturnNormalMode:
                 {
-                    wait.Update();
                     DataFrameMeta temp = GetDataFrameMeta();
                     if (temp == DataFrameMeta.Empty)
                     {
@@ -313,12 +318,11 @@ public sealed partial class FrameConfigurator : IDisposable
                 break;
             case Stage.UpdateReader:
                 reader.InitFrames(DataFrames);
-                wait.Update();
-                wait.Update();
-                reader.UpdateData();
+                configWaitStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 stage++;
                 break;
             case Stage.ValidateData:
+                reader.UpdateData();
                 if (TryResolveRaceAndClass(out UnitRace race, out UnitClass @class, out ClientVersion clientVersion))
                 {
                     if (auto)
@@ -328,12 +332,13 @@ public sealed partial class FrameConfigurator : IDisposable
 
                     stage++;
                 }
-                else
+                else if (System.Diagnostics.Stopwatch.GetElapsedTime(configWaitStarted).TotalMilliseconds >= CONFIG_MODE_TIMEOUT_MS)
                 {
                     int rawCell46 = reader.Data.Length > 46 ? reader.GetInt(46) : -1;
                     logger.LogError(
                         "Unable to identify ClientVersion UnitRace and UnitClass! RawCell46={RawCell46} DataLength={DataLength}",
                         rawCell46, reader.Data.Length);
+                    LogCell46CaptureDiagnostic(rawCell46);
                     string? frameError = FrameErrorDiagnostic.Read(screen.ScreenImage, DataFrames);
                     if (frameError != null)
                         logger.LogError("Addon frame error: {FrameError}", frameError);
@@ -367,7 +372,6 @@ public sealed partial class FrameConfigurator : IDisposable
         Probe = null;
 
         reader.InitFrames(DataFrames);
-        wait.Update();
 
         logger.LogDebug("ResetConfigState");
     }
@@ -413,18 +417,21 @@ public sealed partial class FrameConfigurator : IDisposable
 
     public void ToggleManualConfig()
     {
-        if (screenshotThread != null)
+        lock (calibrationSync)
         {
-            cts.Cancel();
-            return;
+            if (screenshotThread != null)
+            {
+                cts.Cancel();
+                return;
+            }
+
+            ResetConfigState();
+
+            cts.Dispose();
+            cts = new();
+            screenshotThread = new Thread(ManualConfigThread);
+            screenshotThread.Start();
         }
-
-        ResetConfigState();
-
-        cts.Dispose();
-        cts = new();
-        screenshotThread = new Thread(ManualConfigThread);
-        screenshotThread.Start();
     }
 
     public bool FinishConfig()
@@ -452,16 +459,43 @@ public sealed partial class FrameConfigurator : IDisposable
 
     public bool StartAutoConfig()
     {
-        screen.Enabled = true;
+        if (!Monitor.TryEnter(calibrationSync))
+            return false;
 
-        while (DoConfig(true))
+        try
         {
-            wait.Update();
+            if (screenshotThread != null)
+                return false;
+
+            return RunAutoConfig();
         }
+        finally
+        {
+            Monitor.Exit(calibrationSync);
+        }
+    }
 
-        screen.Enabled = false;
+    private bool RunAutoConfig()
+    {
+        bool wasEnabled = screen.Enabled;
+        screen.Enabled = true;
+        stage = Stage.Reset;
 
-        return FinishConfig();
+        try
+        {
+            // Setup pixels are read from the captured image. There is no
+            // decoded addon clock before calibration or while setup is active.
+            while (DoConfig(true))
+                wait.Fixed(CAPTURE_POLL_INTERVAL_MS);
+
+            return stage == Stage.Done && FinishConfig();
+        }
+        finally
+        {
+            screen.Enabled = wasEnabled;
+            if (requestedConfigMode)
+                SetInGameConfiguration(false);
+        }
     }
 
     public static void DeleteConfig()
@@ -475,11 +509,12 @@ public sealed partial class FrameConfigurator : IDisposable
         if (string.IsNullOrWhiteSpace(name))
             throw new InvalidOperationException("Addon command is not configured.");
         command.Run($"/{name} {(enabled ? "on" : "off")}");
+        requestedConfigMode = enabled;
     }
 
     public bool TryResolveRaceAndClass(out UnitRace race, out UnitClass @class, out ClientVersion version)
     {
-        if (reader.Data.Length < 46)
+        if (reader.Data.Length <= 46)
         {
             race = 0;
             @class = 0;
@@ -496,6 +531,39 @@ public sealed partial class FrameConfigurator : IDisposable
 
         return Enum.IsDefined(race) && Enum.IsDefined(@class) && Enum.IsDefined(version) &&
             race != UnitRace.None && @class != UnitClass.None && version != ClientVersion.None;
+    }
+
+    private void LogCell46CaptureDiagnostic(int rawCell46)
+    {
+        if (DataFrames.Length <= 46)
+            return;
+
+        DataFrame cell = DataFrames[46];
+        Image<Bgra32> image = screen.ScreenImage;
+        if ((uint)cell.X >= (uint)image.Width || (uint)cell.Y >= (uint)image.Height)
+        {
+            logger.LogError(
+                "Frame capture diagnostic: cell46 index={Index} point=({X},{Y}) is outside image={Width}x{Height}; frames={FrameCount} data={DataLength}",
+                cell.Index, cell.X, cell.Y, image.Width, image.Height, DataFrames.Length, reader.Data.Length);
+            return;
+        }
+
+        Bgra32 cellPixel = image.DangerousGetPixelRowMemory(cell.Y).Span[cell.X];
+        Bgra32 firstPixel = ReadFramePixel(DataFrames[0], image);
+        Bgra32 lastPixel = ReadFramePixel(DataFrames[^1], image);
+        logger.LogError(
+            "Frame capture diagnostic: cell46 index={Index} point=({X},{Y}) rgb=({R},{G},{B}) data={DataValue}; first rgb=({FirstR},{FirstG},{FirstB}); last rgb=({LastR},{LastG},{LastB}); frames={FrameCount} image={Width}x{Height}",
+            cell.Index, cell.X, cell.Y, cellPixel.R, cellPixel.G, cellPixel.B, rawCell46,
+            firstPixel.R, firstPixel.G, firstPixel.B,
+            lastPixel.R, lastPixel.G, lastPixel.B,
+            DataFrames.Length, image.Width, image.Height);
+    }
+
+    private static Bgra32 ReadFramePixel(DataFrame frame, Image<Bgra32> image)
+    {
+        if ((uint)frame.X >= (uint)image.Width || (uint)frame.Y >= (uint)image.Height)
+            return default;
+        return image.DangerousGetPixelRowMemory(frame.Y).Span[frame.X];
     }
 
     [LoggerMessage(

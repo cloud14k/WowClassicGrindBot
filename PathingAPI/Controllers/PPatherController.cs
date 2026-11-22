@@ -255,8 +255,13 @@ public sealed class PPatherController : ControllerBase
     {
         Vector4 from = service.ToWorldZ(uimap, x1, y1, z1, startindoors);
         Vector4 to = service.ToWorldZ(uimap, x2, y2, z2, null);
+        if (service.Engine == PathingEngine.Navmesh)
+        {
+            from.Z = z1;
+            to.Z = z2;
+        }
         Path path = service.DoSearchAtLocations(from, to, eSearch,
-            startIndoors: startindoors, overrideStartIndoors: true);
+            startIndoors: startindoors, overrideStartIndoors: true, destinationHeightInferred: z2 == 0);
         if (path == null)
         {
             return emptyVector3;

@@ -13,6 +13,7 @@ public sealed class ExpressionParser
     private readonly FrozenDictionary<string, Func<bool>> boolVariables;
     private readonly FrozenDictionary<string, Func<ReadOnlySpan<char>, Requirement>> requirementMap;
     private readonly ILogger logger;
+    private readonly IReadOnlySet<string>? unavailableWhenNegative;
 
     private readonly string[] parameterizedPrefixes;
 
@@ -20,12 +21,13 @@ public sealed class ExpressionParser
         Dictionary<string, Func<int>> intVariables,
         FrozenDictionary<string, Func<bool>> boolVariables,
         FrozenDictionary<string, Func<ReadOnlySpan<char>, Requirement>> requirementMap,
-        ILogger logger)
+        ILogger logger, IReadOnlySet<string>? unavailableWhenNegative = null)
     {
         this.intVariables = intVariables;
         this.boolVariables = boolVariables;
         this.requirementMap = requirementMap;
         this.logger = logger;
+        this.unavailableWhenNegative = unavailableWhenNegative;
 
         // Build parameterized prefixes from requirementMap keys
         parameterizedPrefixes = [.. requirementMap.Keys.OrderByDescending(static k => k.Length)];
@@ -57,7 +59,7 @@ public sealed class ExpressionParser
         // If top-level result is int, wrap as expr == 0 for backward compat
         if (result.IsInt)
         {
-            Func<int> intFunc = result.IntFunc!;
+            Func<int?> intFunc = result.IntFunc!;
             Func<string> logFunc = result.LogFunc;
 
             bool hasReq() => intFunc() == 0;
@@ -72,7 +74,7 @@ public sealed class ExpressionParser
 
         return new Requirement
         {
-            HasRequirement = result.BoolFunc!,
+            HasRequirement = () => result.BoolFunc!() == true,
             LogMessage = result.LogFunc
         };
     }
@@ -113,14 +115,23 @@ public sealed class ExpressionParser
             {
                 Func<int> func = intVariables[token.Text];
                 string name = token.Text;
-                return ExprValue.Int(func, () => $"{name} {func()}");
+                if (unavailableWhenNegative?.Contains(name) == true)
+                {
+                    int? Read()
+                    {
+                        int value = func();
+                        return value < 0 ? null : value;
+                    }
+                    return ExprValue.Int(Read, () => $"{name} {Read()?.ToString() ?? "?"}");
+                }
+                return ExprValue.Int(() => func(), () => $"{name} {func()}");
             }
 
             case TokenKind.BoolVariable:
             {
                 Func<bool> func = boolVariables[token.Text];
                 string name = token.Text;
-                return ExprValue.Bool(func, () => name);
+                return ExprValue.Bool(() => func(), () => name);
             }
 
             case TokenKind.Parameterized:
@@ -135,7 +146,7 @@ public sealed class ExpressionParser
 
                 if (operand.IsBool)
                 {
-                    Func<bool> inner = operand.BoolFunc!;
+                    Func<bool?> inner = operand.BoolFunc!;
                     Func<string> log = operand.LogFunc;
                     return ExprValue.Bool(() => !inner(), () => $"{prefix}{log()}");
                 }
@@ -151,7 +162,7 @@ public sealed class ExpressionParser
 
                 if (operand.IsInt)
                 {
-                    Func<int> inner = operand.IntFunc!;
+                    Func<int?> inner = operand.IntFunc!;
                     Func<string> log = operand.LogFunc;
                     return ExprValue.Int(() => -inner(), () => $"-{log()}");
                 }
@@ -227,10 +238,18 @@ public sealed class ExpressionParser
             // Logical: bool, bool -> bool
             case TokenKind.AmpAmp:
                 return LogicalOp(left, right, Requirement.And,
-                    static (a, b) => a() && b());
+                    static (a, b) =>
+                    {
+                        bool? value = a();
+                        return value == false ? false : value & b();
+                    });
             case TokenKind.PipePipe:
                 return LogicalOp(left, right, Requirement.Or,
-                    static (a, b) => a() || b());
+                    static (a, b) =>
+                    {
+                        bool? value = a();
+                        return value == true ? true : value | b();
+                    });
 
             default:
                 throw new InvalidOperationException(
@@ -245,13 +264,13 @@ public sealed class ExpressionParser
             throw new InvalidOperationException(
                 $"Arithmetic operator '{opText}' requires int operands, got: {left.LogFunc()} {opText} {right.LogFunc()}");
 
-        Func<int> lf = left.IntFunc!;
-        Func<int> rf = right.IntFunc!;
+        Func<int?> lf = left.IntFunc!;
+        Func<int?> rf = right.IntFunc!;
         Func<string> ll = left.LogFunc;
         Func<string> rl = right.LogFunc;
 
         return ExprValue.Int(
-            () => op(lf(), rf()),
+            () => lf() is int a && rf() is int b ? op(a, b) : null,
             () => $"{ll()} {opText} {rl()}");
     }
 
@@ -262,25 +281,25 @@ public sealed class ExpressionParser
             throw new InvalidOperationException(
                 $"Comparison operator '{opText}' requires int operands, got: {left.LogFunc()} {opText} {right.LogFunc()}");
 
-        Func<int> lf = left.IntFunc!;
-        Func<int> rf = right.IntFunc!;
+        Func<int?> lf = left.IntFunc!;
+        Func<int?> rf = right.IntFunc!;
         Func<string> ll = left.LogFunc;
         Func<string> rl = right.LogFunc;
 
         return ExprValue.Bool(
-            () => op(lf(), rf()),
+            () => lf() is int a && rf() is int b ? op(a, b) : null,
             () => $"{ll()} {opText} {rl()}");
     }
 
     private static ExprValue LogicalOp(ExprValue left, ExprValue right, string joinText,
-        Func<Func<bool>, Func<bool>, bool> op)
+        Func<Func<bool?>, Func<bool?>, bool?> op)
     {
         // If either side is int, implicitly wrap as expr == 0
-        Func<bool> lBool = left.IsBool
+        Func<bool?> lBool = left.IsBool
             ? left.BoolFunc!
             : WrapIntAsBool(left);
 
-        Func<bool> rBool = right.IsBool
+        Func<bool?> rBool = right.IsBool
             ? right.BoolFunc!
             : WrapIntAsBool(right);
 
@@ -292,10 +311,10 @@ public sealed class ExpressionParser
             () => string.Join(joinText, ll(), rl()));
     }
 
-    private static Func<bool> WrapIntAsBool(ExprValue expr)
+    private static Func<bool?> WrapIntAsBool(ExprValue expr)
     {
-        Func<int> f = expr.IntFunc!;
-        return () => f() == 0;
+        Func<int?> f = expr.IntFunc!;
+        return () => f() is int value ? value == 0 : null;
     }
 
     private static Func<string> WrapIntLog(ExprValue expr)
@@ -312,7 +331,7 @@ public sealed class ExpressionParser
             if (text.Contains(kvp.Key, StringComparison.Ordinal))
             {
                 Requirement req = kvp.Value(text);
-                return ExprValue.Bool(req.HasRequirement, req.LogMessage);
+                return ExprValue.Bool(() => req.HasRequirement(), req.LogMessage);
             }
         }
 
@@ -338,23 +357,23 @@ public sealed class ExpressionParser
 
 internal readonly struct ExprValue
 {
-    public Func<int>? IntFunc { get; }
-    public Func<bool>? BoolFunc { get; }
+    public Func<int?>? IntFunc { get; }
+    public Func<bool?>? BoolFunc { get; }
     public Func<string> LogFunc { get; }
 
     public bool IsInt => IntFunc is not null;
     public bool IsBool => BoolFunc is not null;
 
-    private ExprValue(Func<int>? intFunc, Func<bool>? boolFunc, Func<string> logFunc)
+    private ExprValue(Func<int?>? intFunc, Func<bool?>? boolFunc, Func<string> logFunc)
     {
         IntFunc = intFunc;
         BoolFunc = boolFunc;
         LogFunc = logFunc;
     }
 
-    public static ExprValue Int(Func<int> intFunc, Func<string> logFunc)
+    public static ExprValue Int(Func<int?> intFunc, Func<string> logFunc)
         => new(intFunc, null, logFunc);
 
-    public static ExprValue Bool(Func<bool> boolFunc, Func<string> logFunc)
+    public static ExprValue Bool(Func<bool?> boolFunc, Func<string> logFunc)
         => new(null, boolFunc, logFunc);
 }

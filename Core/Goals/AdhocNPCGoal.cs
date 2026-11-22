@@ -308,7 +308,7 @@ public sealed partial class AdhocNPCGoal : GoapGoal, IGoapEventListener, IRouteP
         Span<Vector3> path = stackalloc Vector3[key.Path.Length];
         key.Path.CopyTo(path);
 
-        bool isWorldCoords = IsWorldCoords(path);
+        bool isWorldCoords = tryFindClosestNPC || IsWorldCoords(path);
 
         Vector3 playerPos;
         int closestIndex = 0;
@@ -348,12 +348,14 @@ public sealed partial class AdhocNPCGoal : GoapGoal, IGoapEventListener, IRouteP
 
         if (closestPoint == path[0] || closestPoint == path[^1])
         {
-            navigation.SetWayPoints(path);
+            if (isWorldCoords) navigation.SetWorldWayPoints(path);
+            else navigation.SetMapWayPoints(path);
         }
         else
         {
             Span<Vector3> points = path[closestIndex..];
-            navigation.SetWayPoints(points);
+            if (isWorldCoords) navigation.SetWorldWayPoints(points);
+            else navigation.SetMapWayPoints(points);
         }
     }
 
@@ -385,9 +387,7 @@ public sealed partial class AdhocNPCGoal : GoapGoal, IGoapEventListener, IRouteP
         if (pathState != PathState.ApproachPathStart || token.IsCancellationRequested)
             return;
 
-        logger.LogError("No path found!");
-
-        Resume();
+        throw new NavigationBlockedException("No path to the NPC route entrance. Resume after repositioning or updating the NPC route.");
     }
 
     private void Navigation_OnWayPointReached()
@@ -523,7 +523,8 @@ public sealed partial class AdhocNPCGoal : GoapGoal, IGoapEventListener, IRouteP
         Span<Vector3> reversePath = stackalloc Vector3[key.Path.Length];
         key.Path.CopyTo(reversePath);
         reversePath.Reverse();
-        navigation.SetWayPoints(reversePath);
+        if (tryFindClosestNPC || IsWorldCoords(reversePath)) navigation.SetWorldWayPoints(reversePath);
+        else navigation.SetMapWayPoints(reversePath);
 
         pathState++;
 

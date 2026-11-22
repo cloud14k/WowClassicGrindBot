@@ -43,7 +43,7 @@ public sealed class ActionBarBits<T> : IActionBarBits, IReader
     // https://wowwiki-archive.fandom.com/wiki/ActionSlot
     public bool Is(KeyAction keyAction)
     {
-        if (keyAction.Slot == 0) return false;
+        if (keyAction.Slot == 0 || !keyAction.UseActionBarReadings) return false;
 
         int index = keyAction.SlotIndex;
         return bits

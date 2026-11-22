@@ -28,7 +28,8 @@ public static class GoalFactory
 {
     /// <summary>Optional behavior-module allow-list used by the interactive behavior test page.</summary>
     public sealed record TestModules(bool PathMove, bool Wait, bool Pull, bool Combat, bool Adhoc, bool Loot, bool NPC,
-        bool Wander = false, int WanderRadius = 50, Vector3 WanderCenter = default, bool TargetCombat = false);
+        bool Wander = false, int WanderRadius = 50, Vector3 WanderCenter = default, bool TargetCombat = false,
+        bool WalkToCorpse = false);
 
     public static IServiceProvider Create(
         IServiceCollection services,
@@ -137,6 +138,15 @@ public static class GoalFactory
         if (testModules != null)
         {
             bool combatEnabled = testModules.Combat || testModules.TargetCombat;
+            // Keep the goal available as a direct, one-shot action in BehaviorTest.
+            // The module checkbox controls autonomous selection; the page button
+            // can explicitly request the goal without rebuilding the session.
+            services.AddScoped<GoapGoal>(provider =>
+            {
+                WalkToCorpseGoal goal = ActivatorUtilities.CreateInstance<WalkToCorpseGoal>(provider);
+                goal.Enabled = testModules.WalkToCorpse;
+                return goal;
+            });
             // Combat keeps its Pull/Approach lifecycle, but does not inherit the
             // profile's route. Follow Route is enabled only by an explicit Path
             // Move selection, or by a standalone Pull test.

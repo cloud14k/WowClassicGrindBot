@@ -6,6 +6,7 @@ local floor = math.floor
 local CreateFrame = CreateFrame
 
 local UIErrorsFrame = UIErrorsFrame
+local issecretvalue = issecretvalue
 local CombatLogGetCurrentEventInfo = CombatLogGetCurrentEventInfo
 local GetSpellInfo = DataToColor.GetSpellInfo
 local GetSpellCastTime = DataToColor.GetSpellCastTime
@@ -52,6 +53,10 @@ local EVENT_CODE_CAST_SUCCESS = 253
 
 local function PushCastEvent(spellId, eventCode)
     if not DataToColor.castEventQueue then return end
+    if issecretvalue and issecretvalue(spellId) then
+        DataToColor.castFeedbackRestricted = true
+        return
+    end
     spellId = (tonumber(spellId) or 0) % 65536
     eventCode = (tonumber(eventCode) or 0) % 256
     if eventCode == 0 then return end
@@ -369,6 +374,7 @@ end
 
 function DataToColor:OnUIErrorMessage(...)
     local message = select(-1, ...)
+    if issecretvalue and issecretvalue(message) then return end
 
     if ignoreErrorListMessages[message] then
         UIErrorsFrame:AddMessage(message, 0.7, 0.7, 0.7) -- show as grey message
@@ -510,7 +516,8 @@ local playerSpellFailed = {
 local playerDamageDone = {
     SWING_DAMAGE = true,
     RANGE_DAMAGE = true,
-    SPELL_DAMAGE = true
+    SPELL_DAMAGE = true,
+    SPELL_PERIODIC_DAMAGE = true
 }
 
 local playerDamageMiss = {
@@ -539,6 +546,21 @@ local unitDied = {
     PARTY_KILL = true
 }
 
+-- Both combat events and target polling may see the same death. Consume the
+-- full GUID's participation record before publishing either counter or queue.
+local function CreditEligibleNpc(targetGUID, tapDenied)
+    if not DataToColor.eligibleKillCredit[targetGUID] then return false end
+    DataToColor.eligibleKillCredit[targetGUID] = nil
+    if tapDenied then return false end
+    local guid = DataToColor:getGuidFromUUID(targetGUID)
+    if not guid or guid <= 0 then return false end
+    DataToColor.CombatCreatureDiedQueue:push(guid)
+    DataToColor.KillEventDiag.lastQueuedGuid = guid
+    DataToColor.lastLoot = DataToColor.C.Loot.Corpse
+    DataToColor.sessionKillCount = DataToColor.sessionKillCount + 1
+    return true
+end
+
 function DataToColor:OnCombatEvent(...)
     local _, subEvent, _, sourceGUID, sourceName, sourceFlags, _, destGUID, destName, destFlags, _, spellId, spellName, _ = ...
     local diag = DataToColor.KillEventDiag
@@ -563,7 +585,8 @@ function DataToColor:OnCombatEvent(...)
         --DataToColor:Print("Damage Taken ", sourceGUID)
 
         local targetGuid = UnitGUID(DataToColor.C.unitTarget)
-        if targetGuid == sourceGUID and not DataToColor:UnitIsTapDenied(DataToColor.C.unitTarget) and DataToColor.eligibleKillCredit[sourceGUID] == nil then
+        if DataToColor.ClientVersion ~= 20 and targetGuid == sourceGUID and
+            not DataToColor:UnitIsTapDenied(DataToColor.C.unitTarget) and DataToColor.eligibleKillCredit[sourceGUID] == nil then
             DataToColor.eligibleKillCredit[sourceGUID] = true
             --DataToColor:Print("Kill Credit added(take): ", sourceGUID)
         end
@@ -572,6 +595,13 @@ function DataToColor:OnCombatEvent(...)
     end
 
     if sourceGUID == DataToColor.playerGUID then
+        if (playerSpellCastStarted[subEvent] or playerSpellCastFinished[subEvent]) and
+            issecretvalue and (issecretvalue(spellId) or
+                (playerSpellFailed[subEvent] and issecretvalue((select(15, ...))))) then
+            DataToColor.castFeedbackRestricted = true
+            return
+        end
+
         if playerSpellCastSuccess[subEvent] then
 
             -- Fix SoM
@@ -661,7 +691,7 @@ function DataToColor:OnCombatEvent(...)
             end
         end
 
-        -- matches SWING_ RANGE_ SPELL_ but not SPELL_PERIODIC
+        -- Direct and periodic damage can both establish kill participation.
         if playerDamageDone[subEvent] or playerDamageMiss[subEvent] then
             --DataToColor:Print(subEvent, " ", destGUID)
 
@@ -765,13 +795,16 @@ function DataToColor:OnCombatEvent(...)
             diag.lastDeathGUID = destGUID or "nil"
             diag.lastDeathEligible = not not DataToColor.eligibleKillCredit[destGUID]
         end
-        if band(destFlags, COMBATLOG_OBJECT_TYPE_NPC) > 0 and DataToColor.eligibleKillCredit[destGUID] then
-            DataToColor.CombatCreatureDiedQueue:push(DataToColor:getGuidFromUUID(destGUID))
+        local denied
+        if destIsNpc then
+            if destGUID == UnitGUID(DataToColor.C.unitTarget) then
+                denied = DataToColor:UnitIsTapDenied(DataToColor.C.unitTarget)
+            elseif destGUID == DataToColor.lastObservedTargetGUID then
+                denied = DataToColor.lastObservedTargetTapDenied
+            end
+        end
+        if destIsNpc and CreditEligibleNpc(destGUID, denied) then
             diag.creditedDeaths = diag.creditedDeaths + 1
-            DataToColor.lastLoot = DataToColor.C.Loot.Corpse
-            DataToColor.sessionKillCount = DataToColor.sessionKillCount + 1
-            --DataToColor:Print(subEvent, " ", destGUID, " ", DataToColor:getGuidFromUUID(destGUID))
-            DataToColor.eligibleKillCredit[destGUID] = nil
         elseif destIsNpc then
             diag.uncreditedDeaths = diag.uncreditedDeaths + 1
         elseif destGUID == DataToColor.playerGUID then
@@ -806,16 +839,23 @@ end
 local function CastEventSpellId(...)
     for i = select("#", ...), 1, -1 do
         local v = select(i, ...)
+        if issecretvalue and issecretvalue(v) then
+            DataToColor.castFeedbackRestricted = true
+            return nil
+        end
         if type(v) == "number" then return v end
     end
     return 0
 end
 
-function DataToColor:OnUnitSpellCastSent(...)
-    --print(...)
-    local unit = select(2, ...)
+local function IsPlayerCastUnit(unit)
+    return not (issecretvalue and issecretvalue(unit)) and unit == DataToColor.C.unitPlayer
+end
+
+function DataToColor:OnUnitSpellCastSent(event, unit, ...)
+    if not IsPlayerCastUnit(unit) then return end
     local spellId = CastEventSpellId(...)
-    if unit ~= DataToColor.C.unitPlayer then return end
+    if not spellId then return end
 
     DataToColor.lastCastEvent = CAST_SENT
     DataToColor.uiErrorMessageTime = DataToColor.globalTime
@@ -823,24 +863,22 @@ function DataToColor:OnUnitSpellCastSent(...)
     PushCastEvent(spellId, EVENT_CODE_CAST_SENT)
 end
 
-function DataToColor:OnUnitSpellCastSucceeded(...)
-    --print(...)
-    local unit = select(2, ...)
+function DataToColor:OnUnitSpellCastSucceeded(event, unit, ...)
+    if not IsPlayerCastUnit(unit) then return end
+    DataToColor:InvalidateActionUseableCache()
     local spellId = CastEventSpellId(...)
-    if unit ~= DataToColor.C.unitPlayer then return end
+    if not spellId then return end
 
     DataToColor.lastCastEvent = CAST_SUCCESS
     DataToColor.uiErrorMessageTime = DataToColor.globalTime
     DataToColor.lastCastSpellId = spellId
     PushCastEvent(spellId, EVENT_CODE_CAST_SUCCESS)
-    DataToColor:InvalidateActionUseableCache()
 end
 
-function DataToColor:OnUnitSpellCastFailed(...)
-    --print(...)
-    local unit = select(2, ...)
+function DataToColor:OnUnitSpellCastFailed(event, unit, ...)
+    if not IsPlayerCastUnit(unit) then return end
     local spellId = CastEventSpellId(...)
-    if unit ~= DataToColor.C.unitPlayer then return end
+    if not spellId then return end
 
     DataToColor.lastCastEvent = DataToColor.uiErrorMessage
     DataToColor.uiErrorMessageTime = DataToColor.globalTime
@@ -849,12 +887,12 @@ function DataToColor:OnUnitSpellCastFailed(...)
 end
 
 function DataToColor:OnUnitSpellCastChannelStart(event, unit, castGUID, spellID)
-    if unit ~= DataToColor.C.unitPlayer then return end
+    if not IsPlayerCastUnit(unit) then return end
     DataToColor.channeling = true
 end
 
 function DataToColor:OnUnitSpellCastChannelStop(event, unit, castGUID, spellID)
-    if unit ~= DataToColor.C.unitPlayer then return end
+    if not IsPlayerCastUnit(unit) then return end
     DataToColor.channeling = false
 end
 
@@ -935,7 +973,10 @@ function DataToColor:OnPlayerTargetChanged(event)
     -- Push target name via unified TextQueue (only for players, NPCs use CreatureDB)
     if UnitIsPlayer(DataToColor.C.unitTarget) then
         local targetName = UnitName(DataToColor.C.unitTarget)
-        if targetName then
+        if not (issecretvalue and issecretvalue(targetName)) and targetName then
+            if DataToColor.ClientVersion == 20 then
+                targetName = DataToColor:getGuidFromUUID(targetGUID) .. ":" .. targetName
+            end
             DataToColor:PushTargetName(targetName)
         end
     end
@@ -981,11 +1022,13 @@ end
 function DataToColor:HandleTargetDeath(targetGUID, tapDenied, usedCachedGUID, fromPoll)
     local diag = DataToColor.KillEventDiag
     if fromPoll then
-        if not targetGUID or targetGUID == DataToColor.lastPolledDeathGUID then
+        if not targetGUID then return end
+        if targetGUID ~= DataToColor.lastPolledDeathGUID then
+            diag.targetPollDeaths = diag.targetPollDeaths + 1
+            DataToColor.lastPolledDeathGUID = targetGUID
+        elseif not DataToColor.eligibleKillCredit[targetGUID] then
             return
         end
-        diag.targetPollDeaths = diag.targetPollDeaths + 1
-        DataToColor.lastPolledDeathGUID = targetGUID
     end
     diag.lastDeathUsedCachedGuid = usedCachedGUID or false
     diag.lastTargetDeathGUID = targetGUID or "none"
@@ -1001,14 +1044,7 @@ function DataToColor:HandleTargetDeath(targetGUID, tapDenied, usedCachedGUID, fr
         return
     end
 
-    -- A denied tap means another player owns the kill.
-    if tapDenied then
-        diag.targetDeathsIgnored = diag.targetDeathsIgnored + 1
-        return
-    end
-
-    local guid = DataToColor:getGuidFromUUID(targetGUID)
-    if guid <= 0 then
+    if not CreditEligibleNpc(targetGUID, tapDenied) then
         diag.targetDeathsIgnored = diag.targetDeathsIgnored + 1
         return
     end
@@ -1018,11 +1054,6 @@ function DataToColor:HandleTargetDeath(targetGUID, tapDenied, usedCachedGUID, fr
         DataToColor.lastObservedTargetGUID = nil
         DataToColor.lastObservedTargetTapDenied = false
     end
-    DataToColor.CombatCreatureDiedQueue:push(guid)
-    diag.lastQueuedGuid = guid
-    DataToColor.lastLoot = DataToColor.C.Loot.Corpse
-    DataToColor.sessionKillCount = DataToColor.sessionKillCount + 1
-    DataToColor.eligibleKillCredit[targetGUID] = nil
     diag.targetDeathsCredited = diag.targetDeathsCredited + 1
 end
 
@@ -1220,10 +1251,10 @@ function DataToColor:HandlePlayerInteractionEvents()
     if DataToColor.DATA_CONFIG.AUTO_REPAIR_ITEMS then
         DataToColor:RepairItems()
     end
-    -- Resurrect player
-    if DataToColor.DATA_CONFIG.AUTO_RESURRECT then
-        DataToColor:ResurrectPlayer()
-    end
+    -- Automatic resurrection disabled.
+    -- if DataToColor.DATA_CONFIG.AUTO_RESURRECT then
+    --     DataToColor:ResurrectPlayer()
+    -- end
 end
 
 -- Declines/Accepts Party Invites.

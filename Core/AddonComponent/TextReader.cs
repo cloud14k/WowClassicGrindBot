@@ -62,6 +62,7 @@ public sealed class TextReader : IReader
 
     /// <summary>The last target name received from the addon.</summary>
     public string LastTargetName { get; private set; } = string.Empty;
+    public int? LastTargetNameGuid { get; private set; }
 
     /// <summary>Collection of received chat messages for UI binding.</summary>
     public ObservableCollection<ChatMessageEntry> Messages { get; } = [];
@@ -77,6 +78,7 @@ public sealed class TextReader : IReader
         currentLength = 0;
         LastTotemName = string.Empty;
         LastTargetName = string.Empty;
+        LastTargetNameGuid = null;
     }
 
     public void Update(IAddonDataProvider reader)
@@ -131,6 +133,13 @@ public sealed class TextReader : IReader
                 break;
 
             case TextCommand.TargetName:
+                int separator = text.IndexOf(':');
+                LastTargetNameGuid = null;
+                if (separator > 0 && int.TryParse(text.AsSpan(0, separator), out int guid))
+                {
+                    LastTargetNameGuid = guid;
+                    text = text[(separator + 1)..];
+                }
                 LastTargetName = text;
                 TargetNameReceived?.Invoke(text);
                 if (logger.IsEnabled(LogLevel.Debug))

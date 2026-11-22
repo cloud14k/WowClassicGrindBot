@@ -74,6 +74,7 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
     public RecordInt UIMapId { get; } = new(4);
 
     public int MapId { get; private set; }
+    public bool AuraDataRestricted => AddonReader.HasRestrictedAuras(reader.Data);
 
     public RecordInt Level { get; } = new(5);
 
@@ -92,20 +93,23 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
         ? RestrictedPercent(reader.GetInt(11), reader.GetInt(10), probeCapture?.ProbeObservation?.Health) ?? 0
         : (1 + reader.GetInt(11)) * 100 / (1 + reader.GetInt(10));
 
-    public int PTMax() => IsRestrictedCell(12) || IsRestrictedCell(13) ? 100 : reader.GetInt(12);
-    public int PTCurrent() => IsRestrictedCell(12) || IsRestrictedCell(13)
-        ? RestrictedPercent(reader.GetInt(13), reader.GetInt(12), probeCapture?.ProbeObservation?.Power) ?? 0
-        : reader.GetInt(13);
+    public int PTMax() => ReadAmount(12);
+    public int PTCurrent() => IsRestrictedCell(13)
+        ? EstimatePower(PTMax(), probeCapture?.ProbeObservation?.Power) : reader.GetInt(13);
     public int PTPercentage() => IsRestrictedCell(12) || IsRestrictedCell(13)
-        ? RestrictedPercent(reader.GetInt(13), reader.GetInt(12), probeCapture?.ProbeObservation?.Power) ?? 0
+        ? RestrictedPercent(reader.GetInt(13), reader.GetInt(12), probeCapture?.ProbeObservation?.Power) ?? -1
         : reader.GetInt(12) == 0 ? 0 : Math.Clamp(reader.GetInt(13) * 100 / reader.GetInt(12), 0, 100);
 
-    public int ManaMax() => IsRestrictedCell(14) || IsRestrictedCell(15) ? 100 : reader.GetInt(14);
-    public int ManaCurrent() => IsRestrictedCell(14) || IsRestrictedCell(15)
-        ? RestrictedPercent(reader.GetInt(15), reader.GetInt(14), probeCapture?.ProbeObservation?.Power) ?? 0
-        : reader.GetInt(15);
+    // Forever hunters use mana as their displayed resource. UnitPowerType can itself
+    // be restricted, leaving the addon's displayed-mana flag unset.
+    private float? DisplayedMana => ((reader.GetInt(100) & AddonBits.DisplayedManaMask) != 0 ||
+        (Version == ClientVersion.Forever && Class == UnitClass.Hunter))
+        ? probeCapture?.ProbeObservation?.Power : null;
+    public int ManaMax() => ReadAmount(14);
+    public int ManaCurrent() => IsRestrictedCell(15)
+        ? EstimatePower(ManaMax(), DisplayedMana) : reader.GetInt(15);
     public int ManaPercent() => IsRestrictedCell(14) || IsRestrictedCell(15)
-        ? RestrictedPercent(reader.GetInt(15), reader.GetInt(14), probeCapture?.ProbeObservation?.Power) ?? 0
+        ? RestrictedPercent(reader.GetInt(15), reader.GetInt(14), DisplayedMana) ?? -1
         : (1 + reader.GetInt(15)) * 100 / (1 + reader.GetInt(14));
 
     public int MaxRune() => IsRestrictedCell(14) ? 0 : reader.GetInt(14);
@@ -140,11 +144,30 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
         return Math.Clamp((int)MathF.Round(visualFraction.Value * 100), 0, 100);
     }
 
-    public int PetMaxHealth() => IsRestrictedCell(38) || IsRestrictedCell(39) ? 100 : reader.GetInt(38);
-    public int PetHealth() => IsRestrictedCell(38) || IsRestrictedCell(39) ? 100 : reader.GetInt(39);
-    public int PetHealthPercent() => IsRestrictedCell(38) || IsRestrictedCell(39)
-        ? 100 : (1 + PetHealth()) * 100 / (1 + PetMaxHealth());
-    public bool PetAlive() => IsRestrictedCell(38) || IsRestrictedCell(39) || PetHealth() > 0;
+    private int ReadAmount(int cell) => IsRestrictedCell(cell) ? -1 : reader.GetInt(cell);
+
+    private static int EstimatePower(int maximum, float? fraction) =>
+        maximum >= 0 && fraction is >= 0 and <= 1 ? (int)MathF.Round(maximum * fraction.Value) : -1;
+
+    private bool PetPercentOnly => Version == ClientVersion.Forever &&
+        (reader.GetInt(100) & AddonBits.PetHealthPercentMask) != 0;
+    public int PetMaxHealth() => ReadAmount(38);
+    public int PetHealth() => PetPercentOnly ? -1 : ReadAmount(39);
+    public int PetHealthPercent()
+    {
+        if (PetPercentOnly)
+        {
+            int percent = reader.GetInt(39);
+            return percent is >= 0 and <= 100 ? percent : -1;
+        }
+        int current = PetHealth(), maximum = PetMaxHealth();
+        return current < 0 || maximum <= 0 ? -1 : (1 + current) * 100 / (1 + maximum);
+    }
+    public bool PetAlive()
+    {
+        int health = PetHealth();
+        return health < 0 ? bits.Pet() : health > 0;
+    }
 
     public SpellInRange SpellInRange { get; }
     public bool WithInPullRange() => SpellInRange.WithinPullRange(this, Class);

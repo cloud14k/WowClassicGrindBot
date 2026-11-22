@@ -29,8 +29,7 @@ public sealed class LocalPathingApi : IPPather
     private readonly PPatherService service;
 
     /// <summary>
-    /// Serializes the pather's two-call search protocol. Route generation added a second
-    /// caller on a different thread; before that the single caller made this unnecessary.
+    /// Serializes local callers while converting endpoints and executing a query.
     /// </summary>
     private readonly System.Threading.Lock searchLock = new();
 
@@ -60,16 +59,20 @@ public sealed class LocalPathingApi : IPPather
         Path path;
         float searchFromMapId;
 
-        // See FindWorldRoute. SearchFrom is captured inside the lock too - it belongs to
-        // the search that just ran, and another caller's SetLocations would replace it.
+        // Capture the map from our endpoint, not the singleton's latest search:
+        // an independent API caller may complete another query before we return.
         lock (searchLock)
         {
-            service.SetLocations(
-                service.ToWorld(uiMap, mapFrom.X, mapFrom.Y, mapFrom.Z),
-                service.ToWorld(uiMap, mapTo.X, mapTo.Y));
-
-            path = service.DoSearch(searchStrategy);
-            searchFromMapId = service.SearchFrom.W;
+            Vector4 from = service.ToWorld(uiMap, mapFrom.X, mapFrom.Y, mapFrom.Z);
+            Vector4 to = service.ToWorld(uiMap, mapTo.X, mapTo.Y, mapTo.Z);
+            if (PathsAreSmoothed)
+            {
+                from.Z = mapFrom.Z;
+                to.Z = mapTo.Z;
+            }
+            path = service.DoSearchAtLocations(from, to, searchStrategy,
+                destinationHeightInferred: mapTo.Z == 0);
+            searchFromMapId = from.W;
         }
 
         if (path == null)
@@ -96,24 +99,34 @@ public sealed class LocalPathingApi : IPPather
         return path.locations.ToArray();
     }
 
-    public Vector3[] FindWorldRoute(int uiMap, bool startIndoors, Vector3 worldFrom, Vector3 worldTo)
+    public Vector3[] FindWorldRoute(int uiMap, bool startIndoors, Vector3 worldFrom, Vector3 worldTo) =>
+        FindWorldRouteCore(uiMap, startIndoors, worldFrom, worldTo, allowInferredStartRecovery: false);
+
+    public Vector3[] FindPlayerRoute(int uiMap, bool startIndoors, Vector3 worldFrom, Vector3 worldTo) =>
+        FindWorldRouteCore(uiMap, startIndoors, worldFrom, worldTo, allowInferredStartRecovery: true);
+
+    private Vector3[] FindWorldRouteCore(int uiMap, bool startIndoors, Vector3 worldFrom, Vector3 worldTo,
+        bool allowInferredStartRecovery)
     {
         long timestamp = Stopwatch.GetTimestamp();
 
         Path path;
 
-        // SetLocations/DoSearch is a stateful two-call protocol on a non-reentrant
-        // singleton (see PPather/CLAUDE.md). Until now the only caller was Navigation's
-        // PathFinderThread, so it was serialized by accident; route generation runs on the
-        // bot thread, which would interleave the two calls and search between the wrong
-        // endpoints.
+        // Execute atomically and carry indoor/unknown-height hints through to
+        // the resolver rather than promoting a sampled height to an explicit Z.
         lock (searchLock)
         {
-            service.SetLocations(
-                service.ToWorldZ(uiMap, worldFrom.X, worldFrom.Y, worldFrom.Z, startIndoors),
-                service.ToWorldZ(uiMap, worldTo.X, worldTo.Y, worldTo.Z));
-
-            path = service.DoSearch(searchStrategy);
+            Vector4 from = service.ToWorldZ(uiMap, worldFrom.X, worldFrom.Y, worldFrom.Z, startIndoors);
+            Vector4 to = service.ToWorldZ(uiMap, worldTo.X, worldTo.Y, worldTo.Z);
+            if (PathsAreSmoothed)
+            {
+                from.Z = worldFrom.Z;
+                to.Z = worldTo.Z;
+            }
+            path = service.DoSearchAtLocations(from, to, searchStrategy,
+                startIndoors: startIndoors, overrideStartIndoors: true,
+                destinationHeightInferred: worldTo.Z == 0,
+                allowInferredStartRecovery: allowInferredStartRecovery);
         }
 
         if (path == null)

@@ -4,21 +4,21 @@
   "PathFilename": "10_Gnome.json",
   "Pull": {
     "Sequence": [
-      {
-        "Name": "Throw",
-        "Key": "6",
-        "Item": true,
-        "WhenUsable": true,
-        "BeforeCastStop": true,
-        "AfterCastWaitMeleeRange": true,
-        "Requirements": [
-          "AddVisible",
-          "HasRangedWeapon",
-          "!InMeleeRange",
-          "SpellInRange:1",
-          "!Items Broken"
-        ]
-      }
+      //{
+        //"Name": "Throw",
+        //"Key": "6",
+        //"Item": true,
+       // "WhenUsable": true,
+       // "BeforeCastStop": true,
+       // "AfterCastWaitMeleeRange": true,
+       // "Requirements": [
+       //   "AddVisible",
+       //   "HasRangedWeapon",
+        //  "!InMeleeRange",
+        //  "SpellInRange:1",
+       //   "!Items Broken"
+        //]
+     // }
     ]
   },
   "Combat": {

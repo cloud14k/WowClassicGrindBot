@@ -2,8 +2,6 @@
 
 using Microsoft.Extensions.Logging;
 
-using System.Threading.Tasks;
-
 namespace Core.Goals;
 
 public sealed class ParallelGoal : GoapGoal
@@ -78,8 +76,15 @@ public sealed class ParallelGoal : GoapGoal
 
         if (!castSuccess)
         {
-            Cast();
-            
+            for (int i = 0; i < Keys.Length; i++)
+            {
+                if (castingHandler.CastIfReady(Keys[i], None))
+                {
+                    Keys[i].SetClicked();
+                    castSuccess = true;
+                }
+            }
+
             wait.Update(playerReader.DoubleNetworkLatency);
             wait.Update();
         }
@@ -89,21 +94,5 @@ public sealed class ParallelGoal : GoapGoal
     {
         castSuccess = false;
         wait.Update();
-    }
-
-    private void Cast()
-    {
-        Parallel.For(0, Keys.Length, Execute);
-    }
-
-    private void Execute(int i)
-    {
-        if (castingHandler.CastIfReady(Keys[i], None))
-        {
-            Keys[i].ResetCooldown();
-            Keys[i].SetClicked();
-
-            castSuccess = true;
-        }
     }
 }

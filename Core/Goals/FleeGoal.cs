@@ -94,7 +94,7 @@ public sealed class FleeGoal : GoapGoal, IRouteProvider
         Span<Vector3> simplified = PathSimplify.Simplify(array.AsSpan()[..count], PathSimplify.HALF, true);
         MapPoints = simplified.ToArray();
 
-        navigation.SetWayPoints(simplified);
+        navigation.SetMapWayPoints(simplified);
         navigation.ResetStuckParameters();
 
         pooler.Return(array);

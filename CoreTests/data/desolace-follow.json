@@ -1,0 +1,12 @@
+{
+  "DataRoot": "Json",
+  "Product": "wowf",
+  "Build": 70840,
+  "Continent": "Kalimdor",
+  "MapId": 1,
+  "From": [-266.56116, 1052.4558, 91.09773],
+  "To": [-1096.7961, 2154.397, 0],
+  "ExpectedDestinationZ": 63.43876,
+  "ExpectCorridorFallback": true,
+  "OffMeshStart": [-409.5891, 1178.0496, 101.66134]
+}

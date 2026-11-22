@@ -51,6 +51,7 @@ public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureP
     private Rectangle screenRect;
 
     private readonly Vortice.RawRect monitorRect;
+    private readonly ModeRotation rotation;
 
     public Image<Bgra32> ScreenImage { get; init; }
 
@@ -74,6 +75,7 @@ public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureP
     private readonly ID3D11Texture2D minimapTexture;
     private readonly ID3D11Texture2D screenTexture;
     private ID3D11Texture2D addonTexture = null!;
+    private ID3D11Texture2D? rotatedDesktopTexture;
 
     private readonly ID3D11Device device;
     private readonly IDXGIOutputDuplication duplication;
@@ -145,6 +147,7 @@ public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureP
                 output.Description.Monitor == hMonitor)
             {
                 monitorRect = output.Description.DesktopCoordinates;
+                rotation = output.Description.Rotation;
                 windowedMode =
                     (monitorRect.Right - monitorRect.Left) != screenRect.Width ||
                     (monitorRect.Bottom - monitorRect.Top) != screenRect.Height;
@@ -203,8 +206,8 @@ public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureP
         minimapTexture = device.CreateTexture2D(miniMapTextureDesc);
 
         if (logger.IsEnabled(LogLevel.Information))
-            logger.LogInformation("{ScreenRect} - Windowed Mode: {WindowedMode} - Scale: {Scale:F2} - Monitor Rect: {MonitorRect} - Monitor Index: {MonitorIndex}",
-                screenRect, windowedMode, DPI2PPI(GetDpi()), monitorRect, srcIdx);
+            logger.LogInformation("{ScreenRect} - Windowed Mode: {WindowedMode} - Scale: {Scale:F2} - Monitor Rect: {MonitorRect} - Monitor Index: {MonitorIndex} - Rotation: {Rotation}",
+                screenRect, windowedMode, DPI2PPI(GetDpi()), monitorRect, srcIdx, rotation);
     }
 
     public void Dispose()
@@ -217,6 +220,7 @@ public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureP
         try { minimapTexture.Dispose(); } catch { }
         try { addonTexture.Dispose(); } catch { }
         try { screenTexture.Dispose(); } catch { }
+        try { rotatedDesktopTexture?.Dispose(); } catch { }
 
         try { device.Dispose(); } catch { }
         try { adapter.Dispose(); } catch { }
@@ -296,8 +300,11 @@ public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureP
 
         // If only the pointer was updated(that is, the desktop image was not updated),
         // the AccumulatedFrames, TotalMetadataBufferSize, LastPresentTime members are set to zero.
-        if (!result.Success ||
-            frame.AccumulatedFrames == 0 ||
+        if (!result.Success)
+            return;
+
+        using var desktopResource = idxgiResource;
+        if (frame.AccumulatedFrames == 0 ||
             frame.TotalMetadataBufferSize == 0 ||
             frame.LastPresentTime == 0)
         {
@@ -311,6 +318,12 @@ public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureP
 
             lastCapturedTexture?.Dispose();
             lastCapturedTexture = texture;
+
+            if (rotation is ModeRotation.Rotate90 or ModeRotation.Rotate180 or ModeRotation.Rotate270)
+            {
+                UpdateRotatedDesktop(texture);
+                return;
+            }
 
             // Copy client area to GPU texture for compute shader
             // (desktop duplication captures the full monitor; the shader uses
@@ -372,6 +385,86 @@ public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureP
         deviceRemoved = true;
         logger.LogError("GPU device removed (DXGI_ERROR_DEVICE_REMOVED). Screen capture disabled. Restart the bot to recover.");
         return true;
+    }
+
+    private void UpdateRotatedDesktop(ID3D11Texture2D texture)
+    {
+        Texture2DDescription description = texture.Description;
+        int textureWidth = (int)description.Width;
+        int textureHeight = (int)description.Height;
+        bool quarterTurn = rotation != ModeRotation.Rotate180;
+        int desktopWidth = quarterTurn ? textureHeight : textureWidth;
+        int desktopHeight = quarterTurn ? textureWidth : textureHeight;
+        if (screenRect.X < 0 || screenRect.Y < 0 ||
+            screenRect.Right > desktopWidth || screenRect.Bottom > desktopHeight)
+            return;
+
+        if (rotatedDesktopTexture == null)
+        {
+            description.Usage = ResourceUsage.Staging;
+            description.CPUAccessFlags = CpuAccessFlags.Read;
+            description.BindFlags = BindFlags.None;
+            description.MiscFlags = ResourceOptionFlags.None;
+            rotatedDesktopTexture = device.CreateTexture2D(description);
+        }
+
+        // Duplication exposes the native surface. Copy regions in the logical
+        // desktop orientation so calibration and all readers share coordinates.
+        // With no upright GPU texture, NPC detection uses its CPU fallback.
+        var context = device.ImmediateContext;
+        context.CopyResource(rotatedDesktopTexture, texture);
+        MappedSubresource mapped = context.Map(rotatedDesktopTexture, 0, MapMode.Read,
+            Vortice.Direct3D11.MapFlags.None);
+        try
+        {
+            int rowPitch = (int)mapped.RowPitch;
+            var pixels = MemoryMarshal.Cast<byte, uint>(mapped.AsSpan(textureHeight * rowPitch));
+            int stride = rowPitch / Bgra32Size;
+
+            if (frames.Length > 2 && addonSize.Width <= screenRect.Width && addonSize.Height <= screenRect.Height)
+                CopyUprightRegion(addonImage, screenRect.X, screenRect.Y, pixels, stride, textureWidth, textureHeight);
+
+            if ((Enabled || EnablePostProcess || probeCapture.Enabled) &&
+                ScreenImage.Width == screenRect.Width && ScreenImage.Height == screenRect.Height)
+            {
+                CopyUprightRegion(ScreenImage, screenRect.X, screenRect.Y, pixels, stride, textureWidth, textureHeight);
+                probeCapture.Update(ScreenImage, frames);
+            }
+
+            if (MinimapEnabled && MiniMapSize <= screenRect.Width && MiniMapSize <= screenRect.Height)
+                CopyUprightRegion(MiniMapImage, screenRect.Right - MiniMapSize, screenRect.Y,
+                    pixels, stride, textureWidth, textureHeight);
+        }
+        finally
+        {
+            context.Unmap(rotatedDesktopTexture, 0);
+        }
+    }
+
+    private void CopyUprightRegion(Image<Bgra32> image, int x, int y,
+        ReadOnlySpan<uint> source, int stride, int textureWidth, int textureHeight)
+    {
+        if (!image.DangerousTryGetSinglePixelMemory(out Memory<Bgra32> memory))
+            return;
+
+        Span<uint> destination = MemoryMarshal.Cast<Bgra32, uint>(memory.Span);
+        (int offset, int xStep, int yStep) = rotation switch
+        {
+            ModeRotation.Rotate90 => ((textureHeight - 1 - x) * stride + y, -stride, 1),
+            ModeRotation.Rotate180 => ((textureHeight - 1 - y) * stride + textureWidth - 1 - x, -1, -stride),
+            _ => (x * stride + textureWidth - 1 - y, stride, -1)
+        };
+
+        int index = 0;
+        for (int row = 0; row < image.Height; row++)
+        {
+            int sourceIndex = offset + row * yStep;
+            for (int column = 0; column < image.Width; column++)
+            {
+                destination[index++] = source[sourceIndex];
+                sourceIndex += xStep;
+            }
+        }
     }
 
     [SkipLocalsInit]

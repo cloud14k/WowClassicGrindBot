@@ -84,6 +84,19 @@ public sealed class CombatLog : IReader
     /// </summary>
     public bool PlayerOrPetCombat() => bits.Combat() || PetEngaged;
 
+    public bool IsCurrentCombatTarget(PlayerReader playerReader)
+    {
+        int guid = playerReader.TargetGuid;
+        if (guid <= 0 || !bits.Target_Alive())
+            return false;
+
+        bool pulled = ToPull.Contains(guid);
+        return (bits.Target_Hostile() || pulled) &&
+            (pulled || bits.TargetTarget_PlayerOrPet() ||
+             DamageTaken.Contains(guid) || DamageDone.Contains(guid) ||
+             playerReader.PetTargetGuid == guid);
+    }
+
     public CombatLog(AddonBits bits, ILogger<CombatLog>? logger = null)
     {
         this.bits = bits;

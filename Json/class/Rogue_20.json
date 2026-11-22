@@ -124,24 +124,5 @@
         "Log": false
       }
     ]
-  },
-  "NPC": {
-    "Sequence": [
-      {
-        "Name": "Repair Robert Aebischer",
-        "Key": "C",
-        "Requirement": "Durability% < 35",
-        "Cost": 6
-      },
-      {
-        "Name": "Sell Robert Aebischer",
-        "Key": "C",
-        "Requirements": [
-          "BagFull",
-          "BagGreyItem"
-        ],
-        "Cost": 6
-      }
-    ]
   }
-}
+  }

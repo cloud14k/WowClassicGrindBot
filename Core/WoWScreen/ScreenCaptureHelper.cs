@@ -7,6 +7,9 @@ internal static class ScreenCaptureHelper
 {
     public const int Bgra32Size = 4;
 
+    public static SixLabors.ImageSharp.Size ClampContentSize(int width, int height, int textureWidth, int textureHeight)
+        => new(Math.Max(0, Math.Min(width, textureWidth)), Math.Max(0, Math.Min(height, textureHeight)));
+
     [SkipLocalsInit]
     public static void CopyRegion(
         ReadOnlySpan<byte> src, int srcRowPitch,

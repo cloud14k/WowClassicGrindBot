@@ -20,6 +20,7 @@ namespace BlazorServer;
 /// </summary>
 public sealed class GlobalBotHotkeyService : IHostedService, IBehaviorTestHotkey, IDisposable
 {
+    private static readonly TimeSpan StartupReadyTimeout = TimeSpan.FromSeconds(2);
     private const int HotkeyId = 0x4553;
     private const int BehaviorTestHotkeyId = 0x4554;
     private const uint ActivateBehaviorTestHotkeyMessage = NativeMethods.WM_APP + 1;
@@ -74,9 +75,23 @@ public sealed class GlobalBotHotkeyService : IHostedService, IBehaviorTestHotkey
             IsBackground = true,
             Name = "Global Bot Hotkey"
         };
-        thread.Start();
+        try
+        {
+            thread.Start();
 
-        ready.Wait(cancellationToken);
+            if (!ready.Wait(StartupReadyTimeout, cancellationToken))
+            {
+                logger.LogWarning(
+                    "Global hotkey thread did not become ready within {Timeout}; continuing web server startup.",
+                    StartupReadyTimeout);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Hotkeys are optional. A failure to create their message loop must
+            // not prevent Kestrel from starting and serving the configuration UI.
+            logger.LogError(ex, "Unable to start the global hotkey message loop; continuing web server startup.");
+        }
         return Task.CompletedTask;
     }
 
@@ -108,10 +123,10 @@ public sealed class GlobalBotHotkeyService : IHostedService, IBehaviorTestHotkey
 
     private void MessageLoop()
     {
-        threadId = NativeMethods.GetCurrentThreadId();
-
         try
         {
+            threadId = NativeMethods.GetCurrentThreadId();
+
             // A thread message queue must exist before PostThreadMessage can wake it.
             NativeMethods.PeekMessage(
                 out _, nint.Zero, 0, 0, NativeMethods.PM_NOREMOVE);

@@ -38,10 +38,7 @@ public sealed class HidClient : IAsyncDisposable
             // release movement keys if the user probes while the bot is active.
             if ((modifiers != 0 || keys.Count != 0) && allowOutput is not null && !allowOutput())
                 throw new OperationCanceledException("HID keyboard output paused while target is in background.");
-            byte[] payload = new byte[HidProtocol.KeyboardPayloadLength];
-            payload[0] = modifiers;
-            int index = 2;
-            foreach (byte key in keys.Order()) payload[index++] = key;
+            byte[] payload = CreateKeyboardReport();
             byte id = await serial.SendReportAsync(HidProtocol.KeyboardReportId, payload, token).ConfigureAwait(false);
             PcLog?.Invoke($"ACK [{id}] PROBE");
             return id;
@@ -81,6 +78,33 @@ public sealed class HidClient : IAsyncDisposable
         {
             if (Modifier(vk, out byte bit)) modifiers &= (byte)~bit; else keys.Remove(MapKey(vk));
             await SendKeyboardAsync(token).ConfigureAwait(false);
+        }
+        finally { stateLock.Release(); }
+    }
+
+    public async Task PressKeyAsync(int vk, byte pressModifiers, int milliseconds, bool alreadyHeld,
+        Action onPressed, CancellationToken token)
+    {
+        // A press of an explicitly held key must still release it if this action is cancelled.
+        await stateLock.WaitAsync(alreadyHeld ? CancellationToken.None : token).ConfigureAwait(false);
+        try
+        {
+            bool isModifier = Modifier(vk, out byte bit);
+            byte usage = isModifier ? (byte)0 : MapKey(vk);
+            byte[] press = CreateKeyboardReport((byte)(pressModifiers | bit), usage);
+            try
+            {
+                await SendKeyboardAsync(press, token).ConfigureAwait(false);
+                onPressed();
+                await Task.Delay(milliseconds, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                // Temporary keys never enter the state used for focus recovery or probing.
+                if (isModifier) modifiers &= (byte)~bit;
+                else keys.Remove(usage);
+                await SendKeyboardAsync(CreateKeyboardReport(), CancellationToken.None, releasing: true).ConfigureAwait(false);
+            }
         }
         finally { stateLock.Release(); }
     }
@@ -218,14 +242,34 @@ public sealed class HidClient : IAsyncDisposable
         finally { stateLock.Release(); }
     }
 
-    private async Task SendKeyboardAsync(CancellationToken token)
+    private byte[] CreateKeyboardReport(byte pressModifiers = 0, byte pressUsage = 0)
     {
-        if ((modifiers != 0 || keys.Count != 0) && allowOutput is not null && !allowOutput())
-            throw new OperationCanceledException("HID keyboard output paused while target is in background.");
-        byte[] payload = new byte[8]; payload[0] = modifiers;
-        int index = 2; foreach (byte key in keys.Order()) payload[index++] = key;
+        byte[] payload = new byte[HidProtocol.KeyboardPayloadLength];
+        payload[0] = (byte)(modifiers | pressModifiers);
+        int index = 2;
+        foreach (byte key in keys.Order()) payload[index++] = key;
+        if (pressUsage != 0 && !keys.Contains(pressUsage))
+        {
+            if (index == payload.Length)
+                throw new InvalidOperationException("HID boot keyboard supports at most six ordinary keys.");
+            payload[index] = pressUsage;
+        }
+        return payload;
+    }
+
+    private Task SendKeyboardAsync(CancellationToken token) => SendKeyboardAsync(CreateKeyboardReport(), token);
+
+    private async Task SendKeyboardAsync(byte[] payload, CancellationToken token, bool releasing = false)
+    {
+        if ((payload[0] != 0 || payload[2] != 0) && allowOutput?.Invoke() == false)
+        {
+            if (releasing)
+                Array.Clear(payload);
+            else
+                throw new OperationCanceledException("HID keyboard output paused while target is in background.");
+        }
         byte id = await serial.SendReportAsync(HidProtocol.KeyboardReportId, payload, token).ConfigureAwait(false);
-        PcLog?.Invoke($"ACK [{id}] KEYBOARD mods={modifiers:X2} keys={string.Join(',', keys.Select(KeyName))}");
+        PcLog?.Invoke($"ACK [{id}] KEYBOARD mods={payload[0]:X2} keys={string.Join(',', payload.Skip(2).Where(key => key != 0).Select(KeyName))}");
     }
 
     private async Task SendMouseAsync(int x, int y, int wheel, int pan, CancellationToken token)

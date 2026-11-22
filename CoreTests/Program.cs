@@ -45,12 +45,15 @@ internal sealed class Program
         ["find-target"] = Test_FindTargetByCursor,
         ["pather"] = Test_PPather,
         ["navmesh"] = Test_NavmeshCoords,
+        ["navmesh-cache"] = args => P45GeometryRegression.RunCacheLoading(args),
         ["p45"] = args => P45Regression.Run(logger, args),
         ["forever-region"] = ForeverRegionRuntimeRegression.Run,
         ["routegen"] = Test_RouteGeneration,
         ["npc-regression"] = args => Test_NpcNameFinderRegression.Run(logger),
         ["combat-recovery"] = _ => Test_CombatRecovery.Run(),
         ["goal-liveness"] = _ => Test_GoalLiveness.Run(),
+        ["corpse-navigation"] = _ => Test_CorpseNavigation.Run(),
+        ["navmesh-follow"] = args => Test_NavmeshFollowing.Run(logger,loggerFactory,args),
         ["probe-screenshot"] = ProbeScreenshot.Run,
         ["forever-xp"] = Test_ForeverExperience.Run,
         ["probe-watch"] = _ => Test_ProbeWatch.Run(logger, loggerFactory, UseDxgi),
@@ -67,7 +70,7 @@ internal sealed class Program
 
     /// <summary>Suites that need no WoW process - see the attach decision in Main.</summary>
     private static readonly HashSet<string> offlineSuites =
-        new(StringComparer.OrdinalIgnoreCase) { "navmesh", "p45", "forever-region", "routegen", "npc-regression", "combat-recovery", "goal-liveness", "probe-screenshot", "forever-xp", "probe-watch", "position-watch", "state", "keybindings", "record" };
+        new(StringComparer.OrdinalIgnoreCase) { "navmesh", "navmesh-cache", "p45", "forever-region", "routegen", "npc-regression", "combat-recovery", "goal-liveness", "corpse-navigation", "navmesh-follow", "probe-screenshot", "forever-xp", "probe-watch", "position-watch", "state", "keybindings", "record" };
 
     public static Task Main(string[] args)
     {
@@ -134,7 +137,13 @@ internal sealed class Program
 
         if (remaining.Count > 0 && remaining[0].Equals("spline-sim", StringComparison.OrdinalIgnoreCase))
         {
-            SplineSim.SplineSim.Run(logger);
+            Environment.ExitCode = remaining.Count > 1
+                ? SplineSim.SplineSim.RunPath(logger,
+                    System.Text.Json.JsonSerializer.Deserialize<System.Numerics.Vector3[]>(
+                        System.IO.File.ReadAllText(remaining[1]),
+                        new System.Text.Json.JsonSerializerOptions { IncludeFields = true })
+                    ?? throw new ArgumentException("The spline fixture contains no path."))
+                : SplineSim.SplineSim.Run(logger);
             Log.CloseAndFlush();
             return;
         }

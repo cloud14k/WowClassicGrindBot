@@ -13,15 +13,9 @@ namespace Core.Goals;
 public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
 {
     private const bool debug = true;
-    /// <summary>
-    /// The stuck ladder reads "Interact was pressed and the player is still not
-    /// moving", so it cannot be shorter than the gap between presses - and that gap
-    /// is <see cref="ApproachThrottle"/>'s keepalive, not the Approach key cooldown.
-    /// A shorter window hands down its verdict between two presses and clears a
-    /// target the bot was about to walk to.
-    /// </summary>
-    private const double STUCK_INTERVAL_MS =
-        ApproachThrottle.STATIONARY_TARGET_REPEAT_MS;
+    // Allow the client time to start moving, and require sustained inactivity
+    // rather than interpreting one sampled frame as a stuck character.
+    private const double STATIONARY_TIMEOUT_MS = 2000;
     private const double MAX_APPROACH_DURATION_MS = 15_000; // max time to chase to pull
     private const double MIN_TIME_TILL_IDLE = 2000;
 
@@ -82,7 +76,8 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
     private int timeoutAttempts;
     private long lastTimeoutAttempt;
 
-    private double nextStuckCheckTime;
+    private long stationarySince;
+    private bool approachPressed;
 
     private int initialTargetGuid;
     private float initialMinRange;
@@ -146,7 +141,7 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
             approachStart = GetTimestamp();
             probe = CloserTargetProbe.Idle;
             approachExecutor.ResetForNewChase();
-            SetNextStuckTimeCheck();
+            ResetStuckTracking();
             timeoutAttempts = 0;
         }
     }
@@ -162,7 +157,7 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         approachStart = GetTimestamp();
         timeoutAttempts = 0;
         approachExecutor.ResetForNewChase();
-        SetNextStuckTimeCheck();
+        ResetStuckTracking();
 
         probe = CloserTargetProbe.Idle;
         nextNearestProbeTime = 0;
@@ -181,8 +176,12 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         if (inCombat)
             probe = CloserTargetProbe.Idle;
 
+        if (!bits.Target_Alive())
+            return;
+
         if (bits.Combat() && !bits.Target_Combat() &&
-            !combatLog.ToPull.Contains(playerReader.TargetGuid))
+            !combatLog.IsCurrentCombatTarget(playerReader) &&
+            !(playerReader.TargetGuid == initialTargetGuid && bits.Any_AutoAttack()))
         {
             stopMoving.Stop();
 
@@ -215,10 +214,11 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
             return;
         }
 
-        if (!ProbeInFlight)
-            approachExecutor.TryPress(playerReader.WithInCombatRange());
+        bool arrived = playerReader.WithInCombatRange();
+        if (!ProbeInFlight && approachExecutor.TryPress(arrived))
+            approachPressed = true;
 
-        if (!inCombat)
+        if (!inCombat && !arrived)
         {
             NonCombatApproach();
             RandomJump();
@@ -227,12 +227,18 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
 
     private void NonCombatApproach()
     {
-        if (ApproachDurationMs >= nextStuckCheckTime)
+        if (bits.Moving() || ProbeInFlight)
         {
-            SetNextStuckTimeCheck();
+            stationarySince = 0;
+        }
+        else if (approachPressed && !ProbeInFlight)
+        {
+            if (stationarySince == 0)
+                stationarySince = GetTimestamp();
 
-            if (!bits.Moving())
+            if (GetElapsedTime(stationarySince).TotalMilliseconds >= STATIONARY_TIMEOUT_MS)
             {
+                stationarySince = GetTimestamp();
                 if (playerReader.LastUIError is
                     UI_ERROR.ERR_AUTOFOLLOW_TOO_FAR or UI_ERROR.ERR_BADATTACKPOS)
                 {
@@ -257,7 +263,7 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
                         input.PressInteract();
                         wait.Update();
 
-                        SetNextStuckTimeCheck();
+                        ResetStuckTracking();
 
                         return;
                     }
@@ -289,9 +295,10 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         }
     }
 
-    private void SetNextStuckTimeCheck()
+    private void ResetStuckTracking()
     {
-        nextStuckCheckTime = ApproachDurationMs + STUCK_INTERVAL_MS;
+        stationarySince = 0;
+        approachPressed = false;
     }
 
     /// <summary>

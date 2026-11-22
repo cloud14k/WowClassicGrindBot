@@ -15,11 +15,6 @@ namespace Game;
 
 public sealed partial class WowProcessInput : IMouseInput, IDisposable
 {
-    // Virtual key codes for modifier keys
-    private const int VK_SHIFT = 0x10;
-    private const int VK_CONTROL = 0x11;
-    private const int VK_MENU = 0x12;  // Alt key
-
     private readonly ILogger<WowProcessInput> logger;
 
     private readonly WowProcess process;
@@ -132,12 +127,6 @@ public sealed partial class WowProcessInput : IMouseInput, IDisposable
         }
     }
 
-    private void ReleaseTrackedKey(int key)
-    {
-        nativeInput.KeyUp(key);
-        keysDown[key] = false;
-    }
-
     public void KeyDown(ConsoleKey key, bool forced)
     {
         if (IsKeyDown(key))
@@ -210,61 +199,20 @@ public sealed partial class WowProcessInput : IMouseInput, IDisposable
 
     public int PressRandomWithModifier(ConsoleKey key, ModifierKey modifier, int milliseconds = InputDuration.DefaultPress, CancellationToken token = default)
     {
-        // If no modifier, use the simple path
         if (modifier == ModifierKey.None)
-        {
             return PressRandom(key, milliseconds, token);
-        }
 
-        // Note: PostMessage sends WM_KEYDOWN to the window's message queue.
-        // WoW processes messages in FIFO order, so modifier keys are "pressed"
-        // before the main key. No delay needed between messages.
-        // If WoW uses GetKeyState() instead of tracking WM_KEYDOWN messages,
-        // modifiers may not work - would need SendInput (foreground only).
-
-        bool shiftDown = false, ctrlDown = false, altDown = false;
+        keysDown[(int)key] = true;
         int elapsedMs;
         try
         {
-            if ((modifier & ModifierKey.Shift) != 0)
-            {
-                shiftDown = true;
-                keysDown[VK_SHIFT] = true;
-                nativeInput.KeyDown(VK_SHIFT);
-            }
-            if ((modifier & ModifierKey.Ctrl) != 0)
-            {
-                ctrlDown = true;
-                keysDown[VK_CONTROL] = true;
-                nativeInput.KeyDown(VK_CONTROL);
-            }
-            if ((modifier & ModifierKey.Alt) != 0)
-            {
-                altDown = true;
-                keysDown[VK_MENU] = true;
-                nativeInput.KeyDown(VK_MENU);
-            }
-
-            keysDown[(int)key] = true;
-            try
-            {
-                elapsedMs = nativeInput.PressRandom((int)key, milliseconds, token);
-                keysDown[(int)key] = false;
-            }
-            catch
-            {
-                RecoverFailedPress((int)key);
-                throw;
-            }
+            elapsedMs = nativeInput.PressRandomWithModifier((int)key, modifier, milliseconds, token);
+            keysDown[(int)key] = false;
         }
-        finally
+        catch
         {
-            try { if (altDown) ReleaseTrackedKey(VK_MENU); }
-            finally
-            {
-                try { if (ctrlDown) ReleaseTrackedKey(VK_CONTROL); }
-                finally { if (shiftDown) ReleaseTrackedKey(VK_SHIFT); }
-            }
+            RecoverFailedPress((int)key);
+            throw;
         }
 
         LogKeyPressRandomWithModifier(logger, key, modifier, elapsedMs);

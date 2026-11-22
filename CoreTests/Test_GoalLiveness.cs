@@ -26,9 +26,12 @@ internal static class Test_GoalLiveness
     public static void Run()
     {
         StandalonePathSelection();
+        ProfileClassValidation();
+        WaitDeadlines();
+        ApproachRequiresSustainedInactivity();
         Test_ProbeBarReader.Run();
         UnknownRangeIsNotClose();
-        WaitDeadlines();
+        HunterRangeAndSlotReadings();
         PauseWaitingTick();
         RecoveryKeepsSearching();
         CombatTimeout();
@@ -36,9 +39,20 @@ internal static class Test_GoalLiveness
         ApproachCombatTransition();
         ApproachRecoveryDeadline();
         RouteRecovery();
+        InstantCastFeedback();
+        RestrictedCastFeedback();
         SoftTargetRecovery();
         ControlledCastRecovery();
         Console.WriteLine("Goal liveness regression: PASS");
+    }
+
+    private static void ProfileClassValidation()
+    {
+        ClassConfiguration profile = new() { ClassName = "Rogue", FileName = "Rogue_12.json" };
+        profile.ValidatePlayerClass(UnitClass.Rogue);
+        AssertThrows<InvalidOperationException>(() => profile.ValidatePlayerClass(UnitClass.Hunter),
+            "A Rogue profile cannot be run on a Hunter");
+        new ClassConfiguration().ValidatePlayerClass(UnitClass.Hunter);
     }
 
     private static void StandalonePathSelection()
@@ -69,6 +83,43 @@ internal static class Test_GoalLiveness
         f.Provider.Data[49] = 5000;
         Assert(f.Player.MinRangeZero() && !f.Player.InCloseMeleeRange() && f.Player.IsInMeleeRange(),
             "A known 0-5 range remains melee but not close melee");
+    }
+
+    private static void HunterRangeAndSlotReadings()
+    {
+        using Test_CombatRecovery.Fixture f = new();
+        f.Provider.Data[46] = (int)UnitClass.Hunter * 100 + (int)ClientVersion.Forever;
+        f.Provider.Data[49] = 30008;
+        Assert(f.Player.WithInCombatRange() && f.Player.WithInPullRange(),
+            "A known Forever Hunter range band allows ranged combat without spell-range flags");
+        f.Provider.Data[49] = 8005;
+        Assert(!f.Player.WithInCombatRange(), "The Hunter range fallback rejects 5–8 yards");
+        f.Provider.Data[49] = 0;
+        Assert(!f.Player.WithInCombatRange(), "The Hunter range fallback rejects unknown distance");
+
+        KeyAction raptor = new() { Name = "Raptor Strike", Key = "4" };
+        raptor.Init(NullLogger.Instance, false, f.Player, new RecordInt(0));
+        ActionBarBits<ICurrentAction> current = new(25);
+        ActionBarCooldownReader cooldown = new();
+        ActionBarCostReader cost = new(NullLogger<ActionBarCostReader>.Instance);
+        ActionBarCastTimeReader castTime = new();
+        f.Provider.Data[25] = 1 << 3;
+        f.Provider.Data[35] = 410002;
+        f.Provider.Data[36] = 30;
+        f.Provider.Data[37] = 400060;
+        f.Provider.Data[112] = 450200;
+        current.Update(f.Provider);
+        cooldown.Update(f.Provider);
+        cost.Update(f.Provider);
+        castTime.Update(f.Provider);
+        Assert(current.Is(raptor) && cooldown.Get(raptor) > 0 && cost.Get(raptor).Cost == 30 &&
+            castTime.HasCastBar(raptor) && castTime.IsItem(raptor),
+            "An ordinary action uses the current, cost, cooldown and cast-type readings from its slot");
+        raptor.UseActionBarReadings = false;
+        Assert(raptor.ConsoleKey == ConsoleKey.D4 && !current.Is(raptor) &&
+            cooldown.Get(raptor) == 0 && cost.Get(raptor).Cost == 0 &&
+            !castTime.HasCastBar(raptor) && !castTime.IsItem(raptor),
+            "An explicitly configured key can ignore unrelated slot readings without changing the binding");
     }
 
     private static void PauseWaitingTick()
@@ -144,6 +195,17 @@ internal static class Test_GoalLiveness
         using (Wait.WithCancellation(default, control.Token))
             AssertThrows<OperationCanceledException>(() => wait.While(() => true),
                 "Pause/stop cancellation interrupts a condition wait with no frames");
+
+        using CancellationTokenSource deadline = new();
+        deadline.CancelAfter(40);
+        using (Wait.WithCancellation(default))
+        using (Wait.WithDeadline(deadline.Token))
+            AssertThrows<OperationCanceledException>(() => wait.While(() => true),
+                "A nested operation deadline interrupts frame waits");
+        using (Wait.WithDeadline(default))
+        using (Wait.WithCancellation(default, control.Token))
+            AssertThrows<OperationCanceledException>(wait.Update,
+                "An operation deadline does not hide pause cancellation");
 
         AssertThrows<AddonFrameTimeoutException>(() => wait.Until(5000, () => false),
             "Long waits report a missing feed instead of consuming stale frames");
@@ -246,6 +308,8 @@ internal static class Test_GoalLiveness
         Set(agent, "combatLog", f.CombatLog);
         Set(agent, "mountHandler", new NoMount());
         Set(agent, "<State>k__BackingField", new GoapAgentState());
+        Set(agent, "pendingCorpses", Activator.CreateInstance(typeof(GoapAgent)
+            .GetField("pendingCorpses", BindingFlags.Instance | BindingFlags.NonPublic).FieldType));
         Invoke<object>(agent, "UpdateWorldState");
         FindThreatGoal recovery = new(f.Finder, f.Config, f.CombatLog);
         Assert(!agent.WorldState[1 << (int)GoapKey.targetisalive] &&
@@ -265,9 +329,9 @@ internal static class Test_GoalLiveness
             }
         };
         combat.Update();
-        Assert(f.Backend.Pressed.Contains(ConsoleKey.F5) && f.Backend.Pressed.Contains(ConsoleKey.Delete) &&
+        Assert(f.Backend.Pressed.Contains(ConsoleKey.F5) &&
             f.Player.TargetGuid == 999,
-            "An in-flight Combat tick stops attack, clears the dead target and reacquires the remaining attacker");
+            "An in-flight Combat tick stops attack and reacquires the remaining attacker");
 
         // Unknown health (e.g. just acquiring a target) is not evidence of death.
         f.Reset();
@@ -316,8 +380,8 @@ internal static class Test_GoalLiveness
         f.Bits.Update(f.Provider);
         f.Backend.OnPress = key => { if (key == ConsoleKey.Delete) f.SetTarget(0, false, false); };
         combat.Update();
-        Assert(!f.Bits.Target() && killCredit == 1,
-            "An explicit death flag also ends an in-flight combat tick with unknown health and no credit");
+        Assert(f.Bits.Target_Dead() && f.Player.TargetGuid == 1002 && killCredit == 1,
+            "A dead target is retained for looting without inventing kill credit");
     }
 
     private static void ApproachCombatTransition()
@@ -325,7 +389,6 @@ internal static class Test_GoalLiveness
         using Test_CombatRecovery.Fixture f = new();
         using SharedLib.CancellationTokenSource<GoapAgent> session = new();
         f.SetTarget(987, true, true);
-        f.CombatLog.ToPull.Add(987);
         f.Provider.Data[46] = (int)UnitClass.Rogue * 100;
         f.Provider.Data[49] = 20010;
         f.Config.Approach.ConsoleKey = ConsoleKey.F3;
@@ -338,8 +401,15 @@ internal static class Test_GoalLiveness
         Type probe = typeof(ApproachTargetGoal).GetNestedType("CloserTargetProbe", BindingFlags.NonPublic);
         Set(goal, "probe", Enum.Parse(probe, "Settling"));
         goal.Update();
-        Assert(f.Backend.Pressed.Contains(ConsoleKey.F3) && Get(goal, "probe").ToString() == "Idle",
-            "Entering combat during target probing releases the probe and approaches");
+        Assert(f.Backend.Pressed.Contains(ConsoleKey.F3) && !f.Backend.Pressed.Contains(ConsoleKey.Delete) &&
+            Get(goal, "probe").ToString() == "Idle",
+            "An attacker without the target combat flag remains selected while approaching");
+        f.Provider.Data[8] |= 1 << 1;
+        f.Bits.Update(f.Provider);
+        f.Backend.Pressed.Clear();
+        goal.Update();
+        Assert(f.Backend.Pressed.Count == 0, "Approach leaves a dead target available for loot");
+        f.SetTarget(987, true, true);
         Age(goal, "approachStart", 16);
         goal.Update();
         Assert(f.Backend.Pressed.Contains(ConsoleKey.Delete), "Combat approach also enforces a chase deadline");
@@ -350,6 +420,40 @@ internal static class Test_GoalLiveness
         Age(goal, "lastTimeoutAttempt", 2);
         AssertThrows<InvalidOperationException>(goal.Update,
             "Failed approach target clearing also has a finite retry limit");
+    }
+
+    private static void ApproachRequiresSustainedInactivity()
+    {
+        using Test_CombatRecovery.Fixture f = new();
+        using SharedLib.CancellationTokenSource<GoapAgent> session = new();
+        f.SetTarget(987, true, false);
+        f.Provider.Data[8] &= ~(1 << 14);
+        f.Provider.Data[46] = (int)UnitClass.Rogue * 100;
+        f.Provider.Data[49] = 20010;
+        f.Bits.Update(f.Provider);
+        f.Config.Approach.ConsoleKey = ConsoleKey.F3;
+        f.Config.Approach.Cooldown = 0;
+        StopMoving stop = new(f.ProcessInput, f.Player, session, f.Bits);
+        ApproachExecutor executor = new(f.Input, f.Wait, f.Bits, f.Player, new(f.Input, f.Player));
+        ApproachTargetGoal goal = new(NullLogger<ApproachTargetGoal>.Instance,
+            f.Input, f.Wait, f.Player, f.Bits, stop, null, new NoBlacklist(), new NoMount(),
+            f.CombatLog, executor, selectedTargetOnly: true);
+        goal.OnEnter();
+        goal.Update();
+        Assert(f.Backend.Pressed.Contains(ConsoleKey.F3) && !f.Backend.Pressed.Contains(ConsoleKey.Delete),
+            "A newly pressed approach is not immediately treated as stuck");
+        Age(goal, "stationarySince", 3);
+        f.Provider.Data[9] |= 1 << 22;
+        f.Bits.Update(f.Provider);
+        goal.Update();
+        Assert(!f.Backend.Pressed.Contains(ConsoleKey.Delete), "Movement resets the inactivity timer");
+        f.Provider.Data[9] &= ~(1 << 22);
+        f.Bits.Update(f.Provider);
+        goal.Update();
+        Assert(!f.Backend.Pressed.Contains(ConsoleKey.Delete), "A brief stop does not clear the target");
+        Age(goal, "stationarySince", 3);
+        goal.Update();
+        Assert(f.Backend.Pressed.Contains(ConsoleKey.Delete), "Sustained inactivity still clears a stuck target");
     }
 
     private static void ApproachRecoveryDeadline()
@@ -411,11 +515,11 @@ internal static class Test_GoalLiveness
         Assert(!((CancellationTokenSource)Get(goal, "sideActivityCts")).IsCancellationRequested &&
             f.Backend.Pressed.Contains(ConsoleKey.Delete), "An unhandled live target cannot leave route navigation cancelled");
         Set(navigation, "routeBlocked", true);
-        AssertThrows<InvalidOperationException>(navigation.Update,
-            "A blocked navigation with no recovery handler fails explicitly");
+        AssertThrows<NavigationBlockedException>(navigation.Update,
+            "Blocked navigation reports the recoverable exception handled by the session pause loop");
         Set(goal, "consecutivePathFailures", 2);
-        AssertThrows<InvalidOperationException>(() => Invoke<object>(goal, "Navigation_OnNoPathFound"),
-            "Repeated unreachable route anchors fail explicitly instead of looping forever");
+        AssertThrows<NavigationBlockedException>(() => Invoke<object>(goal, "Navigation_OnNoPathFound"),
+            "Repeated unreachable route anchors request a recoverable session pause");
         Set(navigation, "pathfinderFailure", new Exception("Injected pathfinder failure"));
         AssertThrows<InvalidOperationException>(navigation.Update, "Pathfinder worker failures reach the goal driver");
 
@@ -436,6 +540,12 @@ internal static class Test_GoalLiveness
                 f.Input, f.Wait, f.Player, f.Bits, f.Config, real, f.Finder, new NoMount(),
                 null, new NoBlacklist(), null, null, pathOnly: true);
             real.SetWayPoints(realPath.Path);
+            Set(real, "failedAttempt", 2);
+            real.Stop();
+            real.Resume(resetPathFailures: false);
+            Assert((int)Get(real, "failedAttempt") == 2, "Interleaved goals preserve consecutive failures for the same route");
+            real.Resume();
+            Assert((int)Get(real, "failedAttempt") == 0, "Explicit navigation resume starts a new retry sequence");
             Set(real, "routeBlocked", true);
             Invoke<object>(realGoal, "Navigation_OnNoPathFound");
             Assert(!(bool)Get(real, "routeBlocked") && real.HasWaypoint() && real.TotalRoute.Length == 1,
@@ -484,6 +594,133 @@ internal static class Test_GoalLiveness
             "Turn keys are also released on frame failure");
     }
 
+    private static void InstantCastFeedback()
+    {
+        using Test_CombatRecovery.Fixture f = new();
+        using SharedLib.CancellationTokenSource<GoapAgent> session = new();
+        StopMoving stop = new(f.ProcessInput, f.Player, session, f.Bits);
+        CastEventReader events = new();
+        CastingHandler casting = new(NullLogger<CastingHandler>.Instance, f.Input, f.Config, f.Bits,
+            new ActionBarBits<IUsableAction>(), new ActionBarBits<ICurrentAction>(), new ActionBarCastTimeReader(),
+            events, f.Wait, null, f.Player, null, f.CombatLog, stop, null, null, null);
+        KeyAction key = new() { Name = "Aspect of the Monkey", ConsoleKey = ConsoleKey.D6, SpellId = 13163 };
+        f.Provider.Data[96] = 4000030;
+        f.Provider.Data[8] = 0;
+        f.Bits.Update(f.Provider);
+        f.Backend.OnPress = _ =>
+        {
+            f.Provider.Data[113] = 253 * 65536 + key.SpellId;
+            f.Provider.Data[114] = 1;
+            events.Update(f.Provider);
+        };
+        Assert(Invoke<CastResult>(casting, "CastInstant", key, CancellationToken.None) == CastResult.Success,
+            "A fresh successful event confirms the instant cast even when the action slot and global event miss it");
+
+        f.Provider.Data[62] = (int)UI_ERROR.CAST_SUCCESS;
+        f.Player.CastEvent.Update(f.Provider);
+        f.Backend.OnPress = _ => { };
+        Set(key, "globalTime", new RecordInt(0));
+        Set(key, "canRun", true);
+        AdhocGoal goal = new(key, NullLogger<AdhocGoal>.Instance, f.Input, f.Wait, f.Player, stop, casting,
+            new NoMount(), f.Bits, f.CombatLog);
+        int presses = f.Backend.Pressed.Count;
+        goal.Update();
+        Assert(f.Backend.Pressed.Count == presses + 1 && !goal.CanRun(),
+            "Stale cast success is rejected and an unconfirmed ad hoc action yields to other goals");
+        Age(goal, "lastFailedCast", 4);
+        Age(key, "retryAfterTimestamp", 1);
+        Assert(goal.CanRun(), "A failed ad hoc action becomes runnable again after its retry delay");
+    }
+
+    private static void RestrictedCastFeedback()
+    {
+        using Test_CombatRecovery.Fixture f = new();
+        using SharedLib.CancellationTokenSource<GoapAgent> session = new();
+        using BagReader bag = new(null, new EquipmentReader(null));
+        StopMoving stop = new(f.ProcessInput, f.Player, session, f.Bits);
+        ActionBarCastTimeReader castTimes = new();
+        CastingHandler casting = new(NullLogger<CastingHandler>.Instance, f.Input, f.Config, f.Bits,
+            new ActionBarBits<IUsableAction>(), new ActionBarBits<ICurrentAction>(), castTimes,
+            new CastEventReader(), f.Wait, null, f.Player, bag, f.CombatLog, stop, null, null, null);
+
+        f.Provider.Data[96] = 4000030;
+        f.Provider.Data[100] = 1 << 23;
+        f.Config.AutoPetAttack = false;
+        f.SetTarget(987, hostile: true, targetsUs: true);
+        f.Bits.Update(f.Provider);
+        Assert(f.Bits.CastFeedbackRestricted(), "The addon flag marks restricted cast feedback");
+
+        KeyAction sting = new() { Name = "Serpent Sting", ConsoleKey = ConsoleKey.D2, SpellId = 1978 };
+        KeyAction autoShot = new() { Name = "Auto Shot", ConsoleKey = ConsoleKey.D3 };
+        foreach (KeyAction action in new[] { sting, autoShot })
+        {
+            Set(action, "globalTime", new RecordInt(0));
+            Set(action, "canRun", true);
+        }
+        f.Config.Combat.Sequence = [sting, autoShot];
+        f.Backend.OnPress = key =>
+        {
+            if (key == ConsoleKey.D3)
+            {
+                f.Provider.Data[8] |= 1 << 16;
+                f.Bits.Update(f.Provider);
+            }
+        };
+        CombatGoal combat = new(NullLogger<CombatGoal>.Instance, f.Input, f.Wait, f.Player,
+            stop, f.Bits, f.Config, f.Config, casting, f.CombatLog, new NoMount(), castTimes, f.Finder);
+        combat.OnEnter();
+        combat.Update();
+        Assert(f.Backend.Pressed.SequenceEqual([ConsoleKey.D2, ConsoleKey.D3]) &&
+            !sting.CanRun() && f.Bits.AutoShot(),
+            "Unconfirmed Serpent Sting yields to Auto Shot and cannot preempt the next combat tick");
+        Age(sting, "retryAfterTimestamp", 1);
+        Assert(sting.CanRun(), "An unconfirmed combat action becomes eligible again after its delay");
+
+        KeyAction drink = new() { Name = "Drink", ConsoleKey = ConsoleKey.D7 };
+        Set(drink, "globalTime", new RecordInt(0));
+        Set(drink, "canRun", true);
+        f.Config.Parallel.Sequence = [drink];
+        ParallelGoal rest = new(NullLogger<ParallelGoal>.Instance, f.Input, f.Wait, f.Player,
+            stop, f.Config, casting, new NoMount());
+        rest.Update();
+        Assert(f.Backend.Pressed.Last() == ConsoleKey.D7 && !rest.CanRun(),
+            "Unconfirmed drinking yields the recovery goal so the route can resume");
+
+        f.Backend.OnPress = _ =>
+        {
+            f.Provider.Data[47] = 1;
+            f.Provider.Data[62] = (int)UI_ERROR.CAST_SENT;
+            f.Provider.Data[63] = sting.SpellId;
+            f.Player.CastEvent.Update(f.Provider);
+            f.Player.CastSpellId.Update(f.Provider);
+            f.Player.UIErrorTime.Update(f.Provider);
+        };
+        Assert(Invoke<CastResult>(casting, "CastInstant", sting, CancellationToken.None) == CastResult.UIFeedbackNotDetected,
+            "A submitted input alone does not trigger post-cast handling when cast feedback is restricted");
+
+        KeyAction spell = new() { Name = "Test cast bar", ConsoleKey = ConsoleKey.D4, SpellId = 1515 };
+        f.Provider.Data[62] = (int)UI_ERROR.CAST_SENT;
+        f.Player.CastEvent.Update(f.Provider);
+        f.Backend.OnPress = _ => { };
+        Assert(Invoke<CastResult>(casting, "CastCastbar", spell, CancellationToken.None) == CastResult.CurrentActionNotDetected,
+            "A stale cast-sent marker cannot confirm a new cast bar");
+        f.Backend.OnPress = _ => f.Provider.Data[53] = spell.SpellId;
+        Assert(Invoke<CastResult>(casting, "CastCastbar", spell, CancellationToken.None) == CastResult.Success,
+            "A new visible cast bar confirms the action even without a spell event");
+
+        f.Backend.OnPress = _ =>
+        {
+            f.Provider.Data[47] = 2;
+            f.Provider.Data[62] = (int)UI_ERROR.ERR_SPELL_OUT_OF_RANGE;
+            f.Provider.Data[63] = sting.SpellId;
+            f.Player.CastEvent.Update(f.Provider);
+            f.Player.CastSpellId.Update(f.Provider);
+            f.Player.UIErrorTime.Update(f.Provider);
+        };
+        Assert(Invoke<CastResult>(casting, "CastInstant", sting, CancellationToken.None) == CastResult.UIError,
+            "A fresh matching error remains a real cast failure when feedback is restricted");
+    }
+
     private static void ControlledCastRecovery()
     {
         using Test_CombatRecovery.Fixture f = new();
@@ -505,9 +742,9 @@ internal static class Test_GoalLiveness
     private static object Get(object obj, string field) => obj.GetType().GetField(field, BindingFlags.Instance | BindingFlags.NonPublic).GetValue(obj);
     private static void Set(object obj, string field, object value) => obj.GetType().GetField(field, BindingFlags.Instance | BindingFlags.NonPublic).SetValue(obj, value);
     private static void Age(object obj, string field, int seconds) => Set(obj, field, Stopwatch.GetTimestamp() - Stopwatch.Frequency * seconds);
-    private static T Invoke<T>(object obj, string method)
+    private static T Invoke<T>(object obj, string method, params object[] args)
     {
-        try { return (T)obj.GetType().GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic).Invoke(obj, null); }
+        try { return (T)obj.GetType().GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic).Invoke(obj, args); }
         catch (TargetInvocationException e) when (e.InnerException != null) { throw e.InnerException; }
     }
     private static void Assert(bool condition, string message)
@@ -531,6 +768,7 @@ internal static class Test_GoalLiveness
     }
     private sealed class EmptyPather : IPPather
     {
+        public bool PathsAreSmoothed => true;
         public Vector3[] FindMapRoute(int map, Vector3 from, Vector3 to) => [];
         public Vector3[] FindWorldRoute(int map, bool indoors, Vector3 from, Vector3 to) => [];
         public ValueTask DrawLines(List<LineArgs> lines) => ValueTask.CompletedTask;

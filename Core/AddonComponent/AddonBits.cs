@@ -7,16 +7,13 @@ public sealed class AddonBits : IReader, IGameMenuWindowShown
     private const int cell1 = 8;
     private const int cell2 = 9;
     private const int cell3 = 100;
+    internal const int PositionKnownMask = 1 << 20;
+    internal const int DisplayedManaMask = 1 << 21;
+    internal const int PetHealthPercentMask = 1 << 22;
 
     private BitVector32 v1;
     private BitVector32 v2;
     private BitVector32 v3;
-
-    private readonly IProbeCapture? probeCapture;
-
-    public AddonBits(IProbeCapture? probeCapture = null) => this.probeCapture = probeCapture;
-
-    public AddonBits() { }
 
     public void Update(IAddonDataProvider reader)
     {
@@ -27,12 +24,9 @@ public sealed class AddonBits : IReader, IGameMenuWindowShown
         // Health is sampled every addon frame, while the death bit in older
         // addons is event-cached. A known, identified target at zero health
         // is dead even if that event ran before UnitIsDead became true.
+        int maximum = reader.GetInt(18);
         if (Target() && reader.GetInt(57) != 0 &&
-            reader.GetInt(18) > 0 && reader.GetInt(19) == 0)
-            v1[Mask._1] = true;
-
-        ProbeObservation? observation = probeCapture?.ProbeObservation;
-        if (Target() && observation?.TargetGuid == reader.GetInt(57) && observation.Target is <= 0.005f)
+            maximum is > 0 and < 0xFFFFFF && reader.GetInt(19) == 0)
             v1[Mask._1] = true;
     }
 
@@ -158,4 +152,6 @@ public sealed class AddonBits : IReader, IGameMenuWindowShown
     /// pull to the pet waits out the whole pull timer for nothing.</para>
     /// </summary>
     public bool Pet_CanPull() => v3[Mask._18];
+
+    public bool CastFeedbackRestricted() => v3[Mask._23];
 }

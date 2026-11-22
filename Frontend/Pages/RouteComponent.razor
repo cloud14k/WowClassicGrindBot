@@ -181,6 +181,12 @@
             targetCombat = Bits.Target_Combat(),
             heading = PlayerReader.Direction,
             deaths = deathWorld.Select(static p => new[] { p.X, p.Y }).ToArray(),
+            pois = routeInfo?.PoiSnapshot().Select(poi =>
+            {
+                Vector3 world = worldmapAreaDB.ToWorld_FlipXY(uiMapId, poi.MapLoc);
+                return new { position = new[] { world.X, world.Y }, name = poi.Name,
+                    color = poi.Color, radius = poi.Radius };
+            }).ToArray(),
             routeColor = botController.GoapAgent?.CurrentGoal is FollowRouteGoal ? "#4388ff" : "#ff9d32",
             playerColor = Bits.Combat() ? "#ff4040" : botController.GoapAgent?.CurrentGoal is FollowRouteGoal ? "#4388ff" : "#ff9d32",
             targetColor = Bits.Target_Combat() ? "#ff4040" : "#ffe34d"

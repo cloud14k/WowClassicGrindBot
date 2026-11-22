@@ -18,6 +18,11 @@ public interface IPPather
 
     Vector3[] FindMapRoute(int uiMap, Vector3 mapFrom, Vector3 mapTo);
     Vector3[] FindWorldRoute(int uiMap, bool startIndoors, Vector3 worldFrom, Vector3 worldTo);
+
+    /// <summary>Finds a route from the live player's position, whose height may be inferred.</summary>
+    Vector3[] FindPlayerRoute(int uiMap, bool startIndoors, Vector3 worldFrom, Vector3 worldTo) =>
+        FindWorldRoute(uiMap, startIndoors, worldFrom, worldTo);
+
     ValueTask DrawLines(List<LineArgs> lineArgs);
     ValueTask DrawSphere(SphereArgs args);
 }

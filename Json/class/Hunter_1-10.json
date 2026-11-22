@@ -348,54 +348,5 @@
         "Cost": 3
       }
     ]
-  },
-  "NPC": {
-    "Sequence": [
-      {
-        "Cost": 6,
-        "Name": "Repair",
-        "Requirement": "Items Broken"
-      },
-      {
-        "Cost": 6,
-        "Name": "Sell",
-        "Requirements": [
-          "BagFull",
-          "BagGreyItem"
-        ]
-      },
-      {
-        // Restock arrows - only when the ranged slot actually takes them.
-        "Cost": 6,
-        "Name": "VendorAmmo",
-        "Requirements": [
-          "RangedWeapon:Bow || RangedWeapon:Crossbow",
-          "!BagItem:ITEM_ARROW:MIN_COUNT_AMMO",
-          "Money > AMMO_BUY_STACKS * AMMO_COST_COPPER"
-        ],
-        "MacroText": "/run local a={'$ITEM_NAME_ARROW',$AMMO_BUY_STACKS} for i=1,GetMerchantNumItems() do if GetMerchantItemInfo(i)==a[1] then for j=1,a[2] do BuyMerchantItem(i,200) end end end"
-      },
-      {
-        // Same, for a gun.
-        "Cost": 6,
-        "Name": "VendorAmmo",
-        "Requirements": [
-          "RangedWeapon:Gun",
-          "!BagItem:ITEM_BULLET:MIN_COUNT_AMMO",
-          "Money > AMMO_BUY_STACKS * AMMO_COST_COPPER"
-        ],
-        "MacroText": "/run local a={'$ITEM_NAME_BULLET',$AMMO_BUY_STACKS} for i=1,GetMerchantNumItems() do if GetMerchantItemInfo(i)==a[1] then for j=1,a[2] do BuyMerchantItem(i,200) end end end"
-      },
-      {
-        "Name": "ClassTrainer",
-        "Requirements": [
-          "HasTrainableSpell",
-          "VendoredOrRepairedRecently",
-          "Money > 100", // 1 silver
-          "SecondsSinceTrained > TRAIN_COOLDOWN_SEC"
-        ],
-        "Cost": 6.1
-      }
-    ]
   }
 }

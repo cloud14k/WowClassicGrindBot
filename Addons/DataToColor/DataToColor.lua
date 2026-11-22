@@ -176,7 +176,7 @@ DataToColor.DATA_CONFIG = {
     ACCEPT_PARTY_REQUESTS = false, -- O
     DECLINE_PARTY_REQUESTS = false, -- O
     AUTO_REPAIR_ITEMS = true, -- O
-    AUTO_RESURRECT = true,
+    -- AUTO_RESURRECT = true, -- Disabled: do not automatically release or retrieve the corpse.
     AUTO_SELL_GREY_ITEMS = true
 }
 
@@ -236,6 +236,7 @@ DataToColor.lastMainHandMeleeSwing = 0
 DataToColor.lastDamageDoneTime = 0
 DataToColor.lastCastEvent = 0
 DataToColor.lastCastSpellId = 0
+DataToColor.castFeedbackRestricted = false
 DataToColor.lastCastGCD = 0
 
 DataToColor.lastCastStartTime = 0
@@ -566,6 +567,7 @@ function DataToColor:Reset()
     DataToColor.lastMainHandMeleeSwing = 0
     DataToColor.lastCastEvent = 0
     DataToColor.lastCastSpellId = 0
+    DataToColor.castFeedbackRestricted = false
     DataToColor.lastCastGCD = 0
 
     DataToColor.lastCastStartTime = 0
@@ -1143,7 +1145,7 @@ function DataToColor:CreateFrames()
                 DataToColor.globalTime = initPhase
             end
 
-            local x, y = DataToColor:GetPosition()
+            local x, y, positionKnown = DataToColor:GetPosition()
             Pixel(fixed24, x, 1)
             Pixel(fixed24, y, 2)
 
@@ -1332,8 +1334,20 @@ function DataToColor:CreateFrames()
             Pixel(int, nextEvent or 0, 113)
             Pixel(int, DataToColor.castEventSeq, 114)
 
-            Pixel(int, UnitHealthMax(DataToColor.C.unitPet), 38)
-            Pixel(int, UnitHealth(DataToColor.C.unitPet), 39)
+            local pet = DataToColor.C.unitPet
+            local petMax, petHealth = UnitHealthMax(pet), UnitHealth(pet)
+            local petPercentOnly = false
+            if DataToColor.ClientVersion == 20 and UnitHealthPercent and issecretvalue and
+                issecretvalue(petHealth) then
+                local ok, fraction = pcall(UnitHealthPercent, pet, false)
+                if ok and not issecretvalue(fraction) and type(fraction) == "number" and
+                    fraction >= 0 and fraction <= 1 then
+                    petHealth = floor(fraction * 100 + 0.5)
+                    petPercentOnly = true
+                end
+            end
+            Pixel(int, petMax, 38)
+            Pixel(int, petHealth, 39)
 
             if globalTick - spellsInRangeTick >= 5 then
                 spellsInRangeCache = DataToColor:areSpellsInRange()
@@ -1604,6 +1618,17 @@ function DataToColor:CreateFrames()
             local bits3 = DataToColor:Bits3Cached()
             if DataToColor.ClientVersion == 20 and DataToColor.AuraDataRestricted then
                 bits3 = bits3 + 524288 -- bit 19: aura state is incomplete
+            end
+            if DataToColor.ClientVersion == 20 then
+                if positionKnown then bits3 = bits3 + 1048576 end -- bit 20: includes a genuine (0,0)
+                local powerType = UnitPowerType(DataToColor.C.unitPlayer)
+                if not (issecretvalue and issecretvalue(powerType)) and powerType == PowerType.Mana then
+                    bits3 = bits3 + 2097152 -- bit 21: displayed resource is mana
+                end
+                if petPercentOnly then bits3 = bits3 + 4194304 end -- bit 22: cell 39 is percent
+            end
+            if DataToColor.castFeedbackRestricted then
+                bits3 = bits3 + 8388608 -- bit 23: cast feedback may be incomplete
             end
             Pixel(int, bits3, 100)
 

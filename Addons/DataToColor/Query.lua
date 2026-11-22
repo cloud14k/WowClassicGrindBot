@@ -42,8 +42,15 @@ local IsUsableItem = (C_Item and C_Item.IsUsableItem) or IsUsableItem
 local IsUsableAction = IsUsableAction
 local IsCurrentAction = IsCurrentAction
 local IsAutoRepeatAction = IsAutoRepeatAction
-
 local IsUsableSpell = (C_Spell and C_Spell.IsSpellUsable) or IsUsableSpell
+
+local function IsReadableActionActive(active)
+    if issecretvalue and issecretvalue(active) then
+        DataToColor.castFeedbackRestricted = true
+        return false
+    end
+    return active
+end
 
 local GetNumSkillLines = GetNumSkillLines
 local GetSkillLineInfo = GetSkillLineInfo
@@ -118,7 +125,11 @@ function DataToColor:GetPosition()
 
     local pos = C_Map.GetPlayerMapPosition(DataToColor.map, DataToColor.C.unitPlayer)
     if pos then
-        return pos:GetXY()
+        local x, y = pos:GetXY()
+        if DataToColor.ClientVersion ~= 20 or
+            (x and y and x >= 0 and x <= 1 and y >= 0 and y <= 1) then
+            return x, y, true
+        end
     end
     return 0, 0
 end
@@ -291,7 +302,11 @@ function DataToColor:PetCanPull(slots, count)
     if slots then
         for i = 1, count do
             local entry = slots[i]
-            if UnitPower(pet, entry.type) >= entry.cost then
+            local power = UnitPower(pet, entry.type)
+            if issecretvalue and issecretvalue(power) then
+                return true
+            end
+            if power >= entry.cost then
                 return true
             end
         end
@@ -306,7 +321,11 @@ function DataToColor:PetCanPull(slots, count)
         local cost, powerType = DataToColor:GetPetActionSpellCost(i)
         if cost then
             sawCosted = true
-            if UnitPower(pet, powerType) >= cost then
+            local power = UnitPower(pet, powerType)
+            if issecretvalue and issecretvalue(power) then
+                return true
+            end
+            if power >= cost then
                 return true
             end
         end
@@ -575,7 +594,7 @@ function DataToColor:populateActionbarCastTime(slot)
 
     -- Auto-repeat actions (Auto Shot for Hunter, Shoot for Wand) behave like
     -- items in the bot's casting flow even though they're technically spells.
-    if not isItem and IsAutoRepeatAction and IsAutoRepeatAction(slot) then
+    if not isItem and IsAutoRepeatAction and IsReadableActionActive(IsAutoRepeatAction(slot)) then
         isItem = true
     end
 
@@ -829,7 +848,8 @@ end
 function DataToColor:isCurrentAction(min, max)
     local isUsableBits = 0
     for i = min, max do
-        if IsCurrentAction(i) or IsAutoRepeatAction(i) then
+        if IsReadableActionActive(IsCurrentAction(i)) or
+            IsReadableActionActive(IsAutoRepeatAction(i)) then
             isUsableBits = isUsableBits + (2 ^ (i - min))
         end
     end

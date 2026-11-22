@@ -229,6 +229,6 @@ public sealed class AutoGatherGoal : GoapGoal, IGoapEventListener, IRouteProvide
         logger.LogWarning($"Found node at {node}");
 
         key.Path = [node];
-        navigation.SetWayPoints(key.Path);
+        navigation.SetMapWayPoints(key.Path);
     }
 }

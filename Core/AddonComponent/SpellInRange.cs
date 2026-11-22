@@ -1,5 +1,7 @@
 ﻿using System.Collections.Specialized;
 
+using SharedLib;
+
 namespace Core;
 
 public sealed class SpellInRange : IReader
@@ -122,7 +124,7 @@ public sealed class SpellInRange : IReader
         UnitClass.Paladin => (playerReader.Level.Value >= 4 && Paladin_Judgement) || playerReader.IsInMeleeRange() ||
                                    (playerReader.Level.Value >= 20 && playerReader.MinRange() <= 20 && playerReader.MaxRange() <= 25),
         UnitClass.Mage => (playerReader.Level.Value >= 4 && Mage_Frostbolt) || Mage_Fireball,
-        UnitClass.Hunter => (playerReader.Level.Value >= 4 && Hunter_SerpentSting) || Hunter_AutoShoot || playerReader.IsInMeleeRange(),
+        UnitClass.Hunter => HunterWithinRange(playerReader),
         UnitClass.Warlock => Warlock_ShadowBolt,
         UnitClass.Shaman => (playerReader.Level.Value >= 4 && Shaman_EarthShock) || Shaman_LightningBolt,
         UnitClass.DeathKnight => DeathKnight_DeathGrip,
@@ -137,10 +139,16 @@ public sealed class SpellInRange : IReader
         UnitClass.Druid => Druid_Wrath || playerReader.IsInMeleeRange(),
         UnitClass.Paladin => (playerReader.Level.Value >= 4 && Paladin_Judgement) || playerReader.IsInMeleeRange(),
         UnitClass.Mage => Mage_Frostbolt || Mage_Fireball,
-        UnitClass.Hunter => (playerReader.Level.Value >= 4 && Hunter_SerpentSting) || Hunter_AutoShoot || playerReader.IsInMeleeRange(),
+        UnitClass.Hunter => HunterWithinRange(playerReader),
         UnitClass.Warlock => Warlock_ShadowBolt,
         UnitClass.Shaman => Shaman_LightningBolt,
         UnitClass.DeathKnight => DeathKnight_IcyTouch || playerReader.IsInMeleeRange(),
         _ => true
     };
+
+    private bool HunterWithinRange(PlayerReader playerReader) =>
+        (playerReader.Level.Value >= 4 && Hunter_SerpentSting) ||
+        Hunter_AutoShoot || playerReader.IsInMeleeRange() ||
+        (playerReader.Version == ClientVersion.Forever && playerReader.MinRange() >= 8 &&
+         playerReader.MaxRange() >= playerReader.MinRange() && playerReader.MaxRange() <= 30);
 }

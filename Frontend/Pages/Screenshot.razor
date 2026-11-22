@@ -1,4 +1,9 @@
 ﻿@page "/Screenshot"
 
-<BotHeader />
+@inject IBotController botController
+
+@if (botController is not ConfigBotController)
+{
+    <BotHeader />
+}
 <ScreenshotComponent Stretch="true" />

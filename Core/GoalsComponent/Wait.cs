@@ -23,7 +23,21 @@ public sealed class Wait : IDisposable
     // Wait is process-wide; session cancellation belongs to the executing thread.
     [ThreadStatic] private static CancellationToken executionToken;
     [ThreadStatic] private static CancellationToken controlToken;
+    [ThreadStatic] private static CancellationToken deadlineToken;
     public static CancellationScope WithCancellation(CancellationToken token, CancellationToken control = default) => new(token, control);
+
+    public static DeadlineScope WithDeadline(CancellationToken token) => new(token);
+
+    public readonly struct DeadlineScope : IDisposable
+    {
+        private readonly CancellationToken previous;
+        internal DeadlineScope(CancellationToken token)
+        {
+            previous = deadlineToken;
+            deadlineToken = token;
+        }
+        public void Dispose() => deadlineToken = previous;
+    }
 
     public readonly struct CancellationScope : IDisposable
     {
@@ -77,6 +91,7 @@ public sealed class Wait : IDisposable
         token.ThrowIfCancellationRequested();
         executionToken.ThrowIfCancellationRequested();
         controlToken.ThrowIfCancellationRequested();
+        deadlineToken.ThrowIfCancellationRequested();
     }
 
     private bool NextFrame(int timeoutMs, CancellationToken cancellation = default)

@@ -59,6 +59,11 @@ public sealed class RouteInfo : IDisposable
 
     public List<RouteInfoPoi> PoiList { get; } = new();
 
+    public RouteInfoPoi[] PoiSnapshot()
+    {
+        lock (PoiList) return PoiList.ToArray();
+    }
+
     private float min;
     private float diff;
 
@@ -150,7 +155,7 @@ public sealed class RouteInfo : IDisposable
         if (areaDB.CurrentArea == null)
             return;
 
-        PoiList.Clear();
+        lock (PoiList) PoiList.Clear();
         /*
         // Visualize the zone pois
         for (int i = 0; i < areaDB.CurrentArea.vendor?.Count; i++)
@@ -183,7 +188,8 @@ public sealed class RouteInfo : IDisposable
     {
         int routeLength = RouteSrc.Count();
         int navLength = RouteToWaypoint.Length;
-        int poiCount = PoiList.Count;
+        RouteInfoPoi[] pois = PoiSnapshot();
+        int poiCount = pois.Length;
 
         bool hasTarget = playerReader.TargetId != 0;
         int extraCount = hasTarget ? 2 : 1;
@@ -196,7 +202,7 @@ public sealed class RouteInfo : IDisposable
 
         for (int i = 0; i < poiCount; i++)
         {
-            total[navLength + i] = PoiList[i].MapLoc;
+            total[navLength + i] = pois[i].MapLoc;
         }
 
         int idx = 0;

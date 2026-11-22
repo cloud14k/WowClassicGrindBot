@@ -26,6 +26,8 @@ public sealed partial class CastingHandler
     public const int SPELL_QUEUE_HALF = 200;
 
     private const int MAX_WAIT_MELEE_RANGE = 10_000;
+    private const int UNCONFIRMED_RETRY_DELAY_MS = 2000;
+    private const int RESTRICTED_FEEDBACK_MIN_MS = 100;
 
     private readonly ILogger<CastingHandler> logger;
     private readonly bool Log;
@@ -169,18 +171,22 @@ public sealed partial class CastingHandler
             UI_ERROR.SPELL_FAILED_TARGETS_DEAD;
     }
 
-    private static float WaitCurrentAction(int duration, Wait wait,
-        PlayerReader playerReader,
-        KeyAction item, ActionBarBits<ICurrentAction> currentAction,
-        CancellationToken token)
-    {
-        return wait.Until(duration, Interrupt);
+    private int CastFeedbackWindow(int duration) =>
+        bits.CastFeedbackRestricted()
+            ? Min(duration, Max(RESTRICTED_FEEDBACK_MIN_MS, playerReader.DoubleNetworkLatency))
+            : duration;
 
-        bool Interrupt() =>
-            currentAction.Is(item) ||
-            playerReader.CastState == UI_ERROR.CAST_SENT ||
-            token.IsCancellationRequested;
-    }
+    private bool HasFreshCastEvent(KeyAction item, int beforeCastEventTime) =>
+        beforeCastEventTime != playerReader.UIErrorTime.Value &&
+        playerReader.CastState != UI_ERROR.NONE &&
+        (item.SpellId == 0 || item.SpellId == playerReader.CastSpellId.Value);
+
+    private bool AutoRepeatActive(KeyAction item) => item.Name switch
+    {
+        "Auto Shot" => bits.AutoShot(),
+        "Shoot" => bits.Shoot(),
+        _ => false
+    };
 
     private static void WaitForItemCastResolution(Wait wait,
         AddonBits bits, PlayerReader playerReader,
@@ -211,7 +217,9 @@ public sealed partial class CastingHandler
         UI_ERROR beforeCastEventValue = playerReader.CastState;
         bool beforeUsable = usableAction.Is(item);
         bool beforeAction = currentAction.Is(item);
+        bool wasAutoRepeating = AutoRepeatActive(item);
 
+        int castEventSequence = castEventReader.Sequence;
         int pressMs = PressKeyAction(item, token);
         if (item.BaseAction)
         {
@@ -223,10 +231,33 @@ public sealed partial class CastingHandler
             return CastResult.Success;
         }
 
-        float elapsedMs = WaitCurrentAction(
-            Max(playerReader.HalfSpellQueueTimeMs, playerReader.RemainCastMs)
-            + playerReader.NetworkLatency,
-            wait, playerReader, item, currentAction, token);
+        bool StartedAutoRepeat() => !wasAutoRepeating && AutoRepeatActive(item);
+
+        bool FreshError() => HasFreshCastEvent(item, beforeCastEventTime) &&
+            !CastInstantSuccessful(playerReader.CastEvent.Value);
+
+        bool ConfirmedInstant() =>
+            StartedAutoRepeat() ||
+            castEventReader.HasSuccessfulEventSince(castEventSequence, item.SpellId) ||
+            (HasFreshCastEvent(item, beforeCastEventTime) &&
+             CastInstantSuccessful(playerReader.CastEvent.Value) &&
+             (!bits.CastFeedbackRestricted() || playerReader.CastState != UI_ERROR.CAST_SENT));
+
+        bool observedAction = false;
+        bool ObservedAttempt()
+        {
+            observedAction = currentAction.Is(item);
+            return observedAction || ConfirmedInstant() ||
+                HasFreshCastEvent(item, beforeCastEventTime) || token.IsCancellationRequested;
+        }
+
+        float elapsedMs = wait.Until(
+            CastFeedbackWindow(Max(playerReader.HalfSpellQueueTimeMs, playerReader.RemainCastMs)
+                + playerReader.NetworkLatency),
+            ObservedAttempt);
+
+        if (token.IsCancellationRequested)
+            return CastResult.TokenInterrupted;
 
         if (DEBUG && Log && item.Log)
             LogInstantInput(logger, item.Name, pressMs,
@@ -238,26 +269,10 @@ public sealed partial class CastingHandler
                 LogInstantInput(logger, item.Name, pressMs,
                     playerReader.CastState, elapsedMs);
 
-            // The action bar bit is the primary signal, but it is only observable while the
-            // slot is highlighted, and for some instants that never survives a frame - Rend
-            // on 3.4.3 shows no outline at all. Against a local server the window is at its
-            // shortest, so the poll missed it on ~60% of instants and reported a cast that
-            // had plainly succeeded as a failure, burning the whole spell-queue wait.
-            //
-            // The addon stamps uiErrorMessageTime alongside lastCastEvent in
-            // OnUnitSpellCastSucceeded, so a cast event newer than the one we saw before
-            // pressing, carrying a success code, is proof the spell went out. Fall through
-            // to the normal post-cast handling rather than returning - AfterCastWaitSwing
-            // and the aura/event wait below still have to run.
-            bool castConfirmed =
-                beforeCastEventTime != playerReader.UIErrorTime.Value &&
-                CastInstantSuccessful(playerReader.CastEvent.Value);
-
-            if (!castConfirmed)
+            // Recheck feedback at the deadline in case it arrived with the final addon frame.
+            if (!ConfirmedInstant())
             {
-                if (!CastInstantSuccessful(playerReader.CastEvent.Value) &&
-                    playerReader.CastState is not UI_ERROR.NONE &&
-                    beforeCastEventTime != playerReader.UIErrorTime.Value)
+                if (FreshError())
                 {
                     return CastResult.UIError;
                 }
@@ -291,26 +306,17 @@ public sealed partial class CastingHandler
         // Spells appears in CombatLog
         else
         {
-            int waitTime = playerReader.SpellQueueTimeMs + playerReader.DoubleNetworkLatency;
+            int waitTime = CastFeedbackWindow(playerReader.SpellQueueTimeMs + playerReader.DoubleNetworkLatency);
 
-            elapsedMs = InstantSpell(waitTime,
-                beforeCastEventTime, beforeAuraHash, item,
-                playerReader, wait, token);
-
-            static float InstantSpell(int durationMs,
-                int beforeCastEventTime,
-                int beforeAuraHash,
-                KeyAction item,
-                PlayerReader playerReader, Wait wait,
-                CancellationToken token)
-            {
-                return wait.Until(durationMs,
-                    interrupt: () =>
-                    beforeAuraHash != playerReader.AuraCount.Hash ||
-                    beforeCastEventTime != playerReader.UIErrorTime.Value ||
-                    token.IsCancellationRequested);
-            }
+            elapsedMs = wait.Until(waitTime, () =>
+                beforeAuraHash != playerReader.AuraCount.Hash ||
+                FreshError() ||
+                ConfirmedInstant() ||
+                token.IsCancellationRequested);
         }
+
+        if (token.IsCancellationRequested)
+            return CastResult.TokenInterrupted;
 
         if (DEBUG && Log && item.Log)
         {
@@ -326,9 +332,15 @@ public sealed partial class CastingHandler
             }
         }
 
-        if (elapsedMs < 0)
+        if (!ConfirmedInstant())
         {
-            if (!DEBUG || (Log && item.Log))
+            if (FreshError())
+            {
+                LogInstantInputFailed(logger, item.Name, pressMs, playerReader.CastState, elapsedMs);
+                return CastResult.UIError;
+            }
+
+            if (elapsedMs < 0 && (!DEBUG || (Log && item.Log)))
             {
                 if (logger.IsEnabled(LogLevel.Information))
                 {
@@ -345,18 +357,14 @@ public sealed partial class CastingHandler
             return CastResult.UIFeedbackNotDetected;
         }
 
-        if (!CastInstantSuccessful(playerReader.CastEvent.Value))
-        {
-            LogInstantInputFailed(logger, item.Name, pressMs, playerReader.CastState, elapsedMs);
-            return CastResult.UIError;
-        }
-        else if (!DEBUG && Log && item.Log)
+        if (!DEBUG && Log && item.Log)
         {
             LogInstantInput(logger, item.Name, pressMs,
                 playerReader.CastState, elapsedMs);
         }
 
-        if (playerReader.CastState == UI_ERROR.CAST_SUCCESS)
+        if ((item.SpellId == 0 || observedAction) && beforeCastEventTime != playerReader.UIErrorTime.Value &&
+            playerReader.CastState == UI_ERROR.CAST_SUCCESS)
         {
             item.SpellId = playerReader.CastSpellId.Value;
         }
@@ -369,7 +377,7 @@ public sealed partial class CastingHandler
         // Wait a short follow-up window for either the auto-attack bit to
         // toggle (success) or a UNIT_SPELLCAST_FAILED to overwrite CastEvent
         // with the error code (failure -> outer retry path runs react.Do).
-        if (isItem)
+        if (isItem && !StartedAutoRepeat())
         {
             WaitForItemCastResolution(wait, bits, playerReader, token);
 
@@ -400,7 +408,8 @@ public sealed partial class CastingHandler
                 bool eventIsOursOrUnknown =
                     latestSpellId == 0 || latestSpellId == item.SpellId;
 
-                if (eventIsOursOrUnknown && !CastInstantSuccessful((int)latest))
+                if (eventIsOursOrUnknown && HasFreshCastEvent(item, beforeCastEventTime) &&
+                    !CastInstantSuccessful((int)latest))
                 {
                     LogInstantInputFailed(logger, item.Name, pressMs, latest, 0);
                     return CastResult.UIError;
@@ -434,7 +443,12 @@ public sealed partial class CastingHandler
         bool beforeUsable = usableAction.Is(item);
         int beforeCastEventTime = playerReader.UIErrorTime.Value;
         UI_ERROR beforeCastEventValue = playerReader.CastState;
+        int beforeCastCount = playerReader.CastCount;
+        int beforeCastSpell = playerReader.SpellBeingCast;
+        bool wasChanneling = bits.Channeling();
+        bool beforeAction = currentAction.Is(item);
 
+        int castEventSequence = castEventReader.Sequence;
         int pressMs = PressKeyAction(item, token);
 
         if (item.BaseAction)
@@ -446,34 +460,44 @@ public sealed partial class CastingHandler
             return CastResult.Success;
         }
 
-        float elapsedMs = WaitCurrentAction(
-            playerReader.DoubleNetworkLatency + playerReader.SpellQueueTimeMs,
-            wait, playerReader, item, currentAction, token);
-
-        // Channeling spells like Cannibalize
-        // does not trigger the IsUsableAction
-        // less then 2 miliseconds
-        if (elapsedMs < 2)
+        bool StartedCasting()
         {
-            wait.Fixed(Max(playerReader.DoubleNetworkLatency, SPELL_QUEUE_HALF));
-            wait.Update(token);
+            int castingSpell = playerReader.SpellBeingCast;
+            return (castingSpell != 0 &&
+                    (castingSpell != beforeCastSpell || playerReader.CastCount != beforeCastCount) &&
+                    (item.SpellId == 0 || castingSpell == item.SpellId)) ||
+                (!wasChanneling && bits.Channeling());
         }
+
+        bool ResolvedCastFeedback() =>
+            StartedCasting() ||
+            castEventReader.HasSuccessfulEventSince(castEventSequence, item.SpellId) ||
+            (HasFreshCastEvent(item, beforeCastEventTime) && playerReader.CastState != UI_ERROR.CAST_SENT);
+
+        float elapsedMs = wait.Until(
+            CastFeedbackWindow(playerReader.DoubleNetworkLatency + playerReader.SpellQueueTimeMs),
+            () => ResolvedCastFeedback() || HasFreshCastEvent(item, beforeCastEventTime) ||
+                (!beforeAction && currentAction.Is(item)) || token.IsCancellationRequested);
+
+        if (token.IsCancellationRequested)
+            return CastResult.TokenInterrupted;
 
         if (DEBUG && Log && item.Log)
             LogCastbarInput(logger, item.Name, pressMs, elapsedMs);
 
-        if (elapsedMs < 0)
+        if (elapsedMs >= 0 && !ResolvedCastFeedback())
         {
-            if (!DEBUG || (Log && item.Log))
-                LogCastbarInput(logger, item.Name, pressMs, elapsedMs);
-
-            return CastResult.CurrentActionNotDetected;
+            // A queued action can become a visible cast on the next frame.
+            wait.Until(CastFeedbackWindow(Max(playerReader.DoubleNetworkLatency, SPELL_QUEUE_HALF)),
+                () => ResolvedCastFeedback() || token.IsCancellationRequested);
         }
 
-        elapsedMs = WaitTilUIErrorTimeChange(
-            playerReader.DoubleNetworkLatency,
-            beforeCastEventTime,
-            wait, playerReader, token);
+        if (token.IsCancellationRequested)
+            return CastResult.TokenInterrupted;
+
+        if (!ResolvedCastFeedback() &&
+            (bits.CastFeedbackRestricted() || !HasFreshCastEvent(item, beforeCastEventTime)))
+            return elapsedMs < 0 ? CastResult.CurrentActionNotDetected : CastResult.UIFeedbackNotDetected;
 
         if (DEBUG && Log && item.Log)
         {
@@ -490,15 +514,18 @@ public sealed partial class CastingHandler
             }
         }
 
-        if (playerReader.CastState is < UI_ERROR.MAX_ERROR_RANGE and
-            not UI_ERROR.NONE)
+        if (HasFreshCastEvent(item, beforeCastEventTime) &&
+            playerReader.CastState < UI_ERROR.MAX_ERROR_RANGE)
         {
             return CastResult.UIError;
         }
 
         // at this point the player has castbar
         playerReader.ResetLastCastGCD();
-        item.SpellId = playerReader.CastSpellId.Value;
+        if (HasFreshCastEvent(item, beforeCastEventTime) && playerReader.CastSpellId.Value != 0)
+            item.SpellId = playerReader.CastSpellId.Value;
+        else if (StartedCasting() && playerReader.SpellBeingCast != 0)
+            item.SpellId = playerReader.SpellBeingCast;
         item.SetClicked();
 
         if (item.AfterCastWaitCastbar)
@@ -519,7 +546,7 @@ public sealed partial class CastingHandler
                     return CastResult.TokenInterrupted;
                 }
             }
-            else if (playerReader.CastState == UI_ERROR.CAST_START)
+            else if (HasFreshCastEvent(item, beforeCastEventTime) && playerReader.CastState == UI_ERROR.CAST_START)
             {
                 beforeCastEventValue = playerReader.CastState;
 
@@ -547,15 +574,6 @@ public sealed partial class CastingHandler
             LogCastbarInput(logger, item.Name, pressMs, elapsedMs);
 
         return CastResult.Success;
-    }
-
-    private static float WaitTilUIErrorTimeChange(int durationMs, int beforeCastEventTime,
-        Wait wait, PlayerReader playerReader, CancellationToken token)
-    {
-        return wait.Until(durationMs,
-            interrupt: () =>
-            beforeCastEventTime != playerReader.UIErrorTime.Value ||
-            token.IsCancellationRequested);
     }
 
     private static void WaitTillNoLongerCastingOrChanneling(int remainMs, Wait wait,
@@ -836,36 +854,29 @@ public sealed partial class CastingHandler
             : CastInstant;
 
         CastResult result = castStrategy(item, token);
-        if (result != CastResult.Success)
+        if (result == CastResult.UIError && !token.IsCancellationRequested)
         {
-            if (result != CastResult.UIError)
-            {
-                if (result == CastResult.TokenInterrupted &&
-                    item.CancelOnInterrupt)
-                {
-                    input.PressESC();
-                    WaitForGCD(item, false, true, CancellationToken.None);
-                    wait.Fixed(playerReader.NetworkLatency);
-                }
-
-                LogFailedDueReason(logger, item.Name, result);
-                return false;
-            }
-
-            // instant cast token interrupted?
-            if (token.IsCancellationRequested)
-            {
-                return false;
-            }
-
             LogFailedAttemptTryAgain(logger, item.Name);
             react.Do(item, token);
 
-            if (token.IsCancellationRequested ||
-                castStrategy(item, token) != CastResult.Success)
-            {
+            if (!token.IsCancellationRequested)
+                result = castStrategy(item, token);
+        }
+
+        if (result != CastResult.Success)
+        {
+            if (DeferUnconfirmedCast(item, result))
                 return false;
+
+            if (result == CastResult.TokenInterrupted && item.CancelOnInterrupt)
+            {
+                input.PressESC();
+                WaitForGCD(item, false, true, CancellationToken.None);
+                wait.Fixed(playerReader.NetworkLatency);
             }
+
+            LogFailedDueReason(logger, item.Name, result);
+            return false;
         }
 
         if (!item.BaseAction)
@@ -881,6 +892,17 @@ public sealed partial class CastingHandler
 
         item.ConsumeCharge();
 
+        return true;
+    }
+
+    private bool DeferUnconfirmedCast(KeyAction item, CastResult result)
+    {
+        if (result is not (CastResult.CurrentActionNotDetected or CastResult.UIFeedbackNotDetected))
+            return false;
+
+        item.DelayUnconfirmedRetry(UNCONFIRMED_RETRY_DELAY_MS);
+        if (Log && item.Log)
+            LogUnconfirmedCast(logger, item.Name, result, UNCONFIRMED_RETRY_DELAY_MS);
         return true;
     }
 
@@ -1132,6 +1154,11 @@ public sealed partial class CastingHandler
         Level = LogLevel.Error,
         Message = "[{name,-17}] ... Cast failed due {reason}!")]
     static partial void LogFailedDueReason(ILogger logger, string name, CastResult reason);
+
+    [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "[{name,-17}] ... Cast unconfirmed ({reason}), deferring retries for at least {delayMs}ms")]
+    static partial void LogUnconfirmedCast(ILogger logger, string name, CastResult reason, int delayMs);
 
     [LoggerMessage(
         EventId = 0099,

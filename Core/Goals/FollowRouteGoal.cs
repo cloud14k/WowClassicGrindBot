@@ -232,7 +232,7 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
         targetFinder.Reset();
     }
 
-    private void Resume()
+    private void Resume(bool resetPathFailures = false)
     {
         SendGoapEvent(FollowRouteChanged.Instance);
 
@@ -256,7 +256,7 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
         }
         else
         {
-            navigation.Resume();
+            navigation.Resume(resetPathFailures);
         }
 
         if (!pathOnly && playerReader.Class != UnitClass.Druid)
@@ -278,7 +278,8 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
         }
         else if (e.GetType() == typeof(ResumeEvent))
         {
-            Resume();
+            consecutivePathFailures = 0;
+            Resume(resetPathFailures: true);
         }
         else if (e.GetType() == typeof(FollowRouteChanged))
         {
@@ -471,7 +472,7 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
     private void Navigation_OnNoPathFound()
     {
         if (++consecutivePathFailures >= 3)
-            throw new InvalidOperationException($"Route '{pathSettings.FileName}' has three unreachable waypoints.");
+            throw new NavigationBlockedException($"Route '{pathSettings.FileName}' has three consecutive failed waypoint queries.");
 
         navigation.SkipCurrentWaypoint();
         if (!navigation.HasWaypoint())
@@ -606,32 +607,32 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
                 if (debug)
                     LogDebug($"{nameof(RefillWaypoints)}: Closest wayPoint: {closestPoint}");
 
-                navigation.SetWayPoints(stackalloc Vector3[1] { closestPoint });
+                navigation.SetWorldWayPoints(stackalloc Vector3[1] { closestPoint });
                 return;
             }
 
             if (skipClosest)
             {
                 int nextIndex = Math.Min(closestIndex + 1, path.Length);
-                navigation.SetWayPoints(path[nextIndex..]);
+                navigation.SetWorldWayPoints(path[nextIndex..]);
                 return;
             }
 
             if (closestPoint == path[0] || closestPoint == path[^1])
             {
                 if (pathSettings.PathThereAndBack)
-                    navigation.SetWayPoints(path);
+                    navigation.SetWorldWayPoints(path);
                 else
                 {
                     path.Reverse();
-                    navigation.SetWayPoints(path);
+                    navigation.SetWorldWayPoints(path);
                 }
             }
             else
             {
                 Span<Vector3> points = path[closestIndex..];
                 Log($"{nameof(RefillWaypoints)} - Set destination from closest to nearest endpoint - with {points.Length} waypoints");
-                navigation.SetWayPoints(points);
+                navigation.SetWorldWayPoints(points);
             }
         }
         else
@@ -664,32 +665,32 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
                 if (debug)
                     LogDebug($"{nameof(RefillWaypoints)}: Closest wayPoint: {mapClosestPoint}");
 
-                navigation.SetWayPoints(stackalloc Vector3[1] { mapClosestPoint });
+                navigation.SetMapWayPoints(stackalloc Vector3[1] { mapClosestPoint });
                 return;
             }
 
             if (skipClosest)
             {
                 int nextIndex = Math.Min(closestIndex + 1, path.Length);
-                navigation.SetWayPoints(path[nextIndex..]);
+                navigation.SetMapWayPoints(path[nextIndex..]);
                 return;
             }
 
             if (mapClosestPoint == path[0] || mapClosestPoint == path[^1])
             {
                 if (pathSettings.PathThereAndBack)
-                    navigation.SetWayPoints(path);
+                    navigation.SetMapWayPoints(path);
                 else
                 {
                     path.Reverse();
-                    navigation.SetWayPoints(path);
+                    navigation.SetMapWayPoints(path);
                 }
             }
             else
             {
                 Span<Vector3> points = path[closestIndex..];
                 Log($"{nameof(RefillWaypoints)} - Set destination from closest to nearest endpoint - with {points.Length} waypoints");
-                navigation.SetWayPoints(points);
+                navigation.SetMapWayPoints(points);
             }
         }
     }

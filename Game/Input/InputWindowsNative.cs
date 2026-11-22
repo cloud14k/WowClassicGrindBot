@@ -1,5 +1,7 @@
 ﻿using SixLabors.ImageSharp;
 
+using SharedLib;
+
 using System;
 using System.Diagnostics;
 using System.Threading;
@@ -113,27 +115,36 @@ public sealed class InputWindowsNative : IInput
         return PressRandom(key, milliseconds, token);
     }
 
-    public int PressRandom(int key, int milliseconds, CancellationToken token)
+    public int PressRandom(int key, int milliseconds, CancellationToken token) =>
+        PressRandomWithModifier(key, ModifierKey.None, milliseconds, token);
+
+    public int PressRandomWithModifier(int key, ModifierKey modifier, int milliseconds, CancellationToken token)
     {
         var (actualKey, shift, ctrl, alt) = TranslateKeyForLayout(key);
+        shift |= (modifier & ModifierKey.Shift) != 0;
+        ctrl |= (modifier & ModifierKey.Ctrl) != 0;
+        alt |= (modifier & ModifierKey.Alt) != 0;
         bool extended = IsExtendedKey(actualKey);
         int downLParam = MakeKeyDownLParam(actualKey, extended);
         int upLParam = MakeKeyUpLParam(actualKey, extended);
 
-        // Press modifiers first if needed
-        PressModifiersDown(shift, ctrl, alt);
-
-        PostKey(WM_KEYDOWN, actualKey, downLParam, true);
-
         int delay = DelayTime(milliseconds);
-        long holdStart = Stopwatch.GetTimestamp();
-        token.WaitHandle.WaitOne(delay);
-
-        PostKey(WM_KEYUP, actualKey, upLParam, false,
-            (int)Stopwatch.GetElapsedTime(holdStart).TotalMilliseconds);
-
-        // Release modifiers
-        ReleaseModifiersUp(shift, ctrl, alt);
+        try
+        {
+            PressModifiersDown(shift, ctrl, alt);
+            long holdStart = Stopwatch.GetTimestamp();
+            try
+            {
+                PostKey(WM_KEYDOWN, actualKey, downLParam, true);
+                token.WaitHandle.WaitOne(delay);
+            }
+            finally
+            {
+                PostKey(WM_KEYUP, actualKey, upLParam, false,
+                    (int)Stopwatch.GetElapsedTime(holdStart).TotalMilliseconds);
+            }
+        }
+        finally { ReleaseModifiersUp(shift, ctrl, alt); }
 
         return delay;
     }

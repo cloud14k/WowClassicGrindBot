@@ -156,6 +156,9 @@ public static class Program
         services.AddHostedService<GlobalBotHotkeyService>(
             provider => provider.GetRequiredService<GlobalBotHotkeyService>());
 
+        // Navmesh indexes and nearby tiles are loaded on demand. Warming every
+        // continent when the bot starts blocks its first query on unrelated I/O.
+
         services.AddSingleton(provider =>
             provider.GetRequiredService<IOptions<JsonOptions>>().Value.SerializerOptions);
 

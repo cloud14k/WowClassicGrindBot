@@ -1528,6 +1528,11 @@ function BindPadCore.SetTriggerOnKeydown()
         BindPadMacro:RegisterForClicks("AnyUp");
         BindPadKey:RegisterForClicks("AnyUp");
     end
+    -- WoW Forever custom CLICK bindings need both press and release events.
+    local interfaceVersion = select(4, GetBuildInfo());
+    if interfaceVersion and interfaceVersion >= 16000 then
+        BindPadMacro:RegisterForClicks("AnyDown", "AnyUp");
+    end
 end
 
 function BindPadCore.DoList(arg)

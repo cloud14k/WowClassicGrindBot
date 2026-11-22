@@ -1,4 +1,5 @@
 using HidShared;
+using SharedLib;
 using SixLabors.ImageSharp;
 using System;
 using System.Collections.Generic;
@@ -57,20 +58,24 @@ public sealed class Esp32HidInput : IInput, IDisposable
 
     private bool IsOutputAllowed() => !Volatile.Read(ref outputPaused) && IsForeground();
 
-    private void WaitForForeground(CancellationToken token = default)
+    private CancellationToken WaitForForeground(CancellationToken token = default)
     {
-        while (!IsOutputAllowed() || FocusToken.IsCancellationRequested)
+        while (true)
         {
             if (Volatile.Read(ref focusFailure) is Exception failure)
                 throw new InvalidOperationException("HID foreground monitor stopped.", failure);
             token.ThrowIfCancellationRequested();
             stopping.Token.ThrowIfCancellationRequested();
+            if (IsOutputAllowed())
+            {
+                lock (sync)
+                {
+                    if (IsOutputAllowed() && !focusLost.IsCancellationRequested)
+                        return focusLost.Token;
+                }
+            }
             Thread.Sleep(50);
         }
-        token.ThrowIfCancellationRequested();
-        stopping.Token.ThrowIfCancellationRequested();
-        if (Volatile.Read(ref focusFailure) is Exception error)
-            throw new InvalidOperationException("HID foreground monitor stopped.", error);
     }
 
     private CancellationToken FocusToken { get { lock (sync) return focusLost.Token; } }
@@ -131,19 +136,17 @@ public sealed class Esp32HidInput : IInput, IDisposable
         catch { /* The port may already be unavailable; fail closed. */ }
     }
 
-    public void KeyDown(int key) => KeyDown(key, CancellationToken.None);
-
-    private void KeyDown(int key, CancellationToken token)
+    public void KeyDown(int key)
     {
         while (true)
         {
-            WaitForForeground(token);
+            WaitForForeground();
             lock (sync)
             {
                 if (!IsOutputAllowed()) continue;
                 try
                 {
-                    client.KeyDownAsync(key, token).GetAwaiter().GetResult();
+                    client.KeyDownAsync(key, stopping.Token).GetAwaiter().GetResult();
                     heldKeys.Add(key);
                     ExecutionObserver?.OnKeyboard((ConsoleKey)key, true);
                     return;
@@ -177,30 +180,55 @@ public sealed class Esp32HidInput : IInput, IDisposable
 
     public int PressRandom(int key, int milliseconds) => PressRandom(key, milliseconds, CancellationToken.None);
 
-    public int PressRandom(int key, int milliseconds, CancellationToken token)
+    public int PressRandom(int key, int milliseconds, CancellationToken token) =>
+        PressRandomWithModifier(key, ModifierKey.None, milliseconds, token);
+
+    public int PressRandomWithModifier(int key, ModifierKey modifier, int milliseconds, CancellationToken token)
     {
         int duration = milliseconds + Random.Shared.Next(35);
-        PressFixed(key, duration, token);
-        return duration;
+        return TryPressFixed(key, modifier, duration, token) ? duration : 0;
     }
 
-    public void PressFixed(int key, int milliseconds, CancellationToken token)
+    public void PressFixed(int key, int milliseconds, CancellationToken token) =>
+        TryPressFixed(key, ModifierKey.None, milliseconds, token);
+
+    private bool TryPressFixed(int key, ModifierKey modifier, int milliseconds, CancellationToken token)
     {
-        if (milliseconds < 1) return;
+        if (milliseconds < 1) return false;
+
+        byte reportModifiers = 0;
+        if ((modifier & ModifierKey.Ctrl) != 0) reportModifiers |= 0x01;
+        if ((modifier & ModifierKey.Shift) != 0) reportModifiers |= 0x02;
+        if ((modifier & ModifierKey.Alt) != 0) reportModifiers |= 0x04;
+
+        CancellationToken foreground = WaitForForeground(token);
+        using CancellationTokenSource press = CancellationTokenSource.CreateLinkedTokenSource(token, stopping.Token, foreground);
+        bool alreadyHeld;
+        lock (sync) alreadyHeld = heldKeys.Remove(key);
+
+        long pressedAt = 0;
         try
         {
-            KeyDown(key, token);
-            int remaining = milliseconds;
-            while (remaining > 0)
+            client.PressKeyAsync(key, reportModifiers, milliseconds, alreadyHeld, () =>
             {
-                WaitForForeground(token);
-                int slice = Math.Min(remaining, 20);
-                long start = Stopwatch.GetTimestamp();
-                if (token.WaitHandle.WaitOne(slice)) token.ThrowIfCancellationRequested();
-                if (IsForeground()) remaining -= Math.Max(1, Math.Min(slice, (int)Stopwatch.GetElapsedTime(start).TotalMilliseconds));
+                pressedAt = Stopwatch.GetTimestamp();
+                ExecutionObserver?.OnKeyboard((ConsoleKey)key, true, modifier: modifier);
+            }, press.Token).GetAwaiter().GetResult();
+            return IsOutputAllowed();
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested && !stopping.IsCancellationRequested &&
+                                                  (foreground.IsCancellationRequested || !IsOutputAllowed()))
+        {
+            return false;
+        }
+        finally
+        {
+            if (pressedAt != 0 || alreadyHeld)
+            {
+                int? duration = pressedAt == 0 ? null : (int)Stopwatch.GetElapsedTime(pressedAt).TotalMilliseconds;
+                ExecutionObserver?.OnKeyboard((ConsoleKey)key, false, duration, modifier);
             }
         }
-        finally { KeyUp(key); }
     }
 
     public void SetCursorPos(Point p)

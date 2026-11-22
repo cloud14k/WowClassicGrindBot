@@ -1,4 +1,4 @@
-﻿#nullable enable
+#nullable enable
 using System;
 using System.Buffers;
 using System.Collections.Generic;
@@ -45,6 +45,7 @@ public sealed class NavmeshPathfinder : IDisposable
 
     /// <summary>A second pass clears the other edge at convex boundary corners.</summary>
     private const int EdgeMarginMaxIterations = 2;
+    private const int CorridorRelaxPasses = 8;
     private const float PathTargetReachedToleranceYards = 0.5f;
     /// <summary>Minimum useful push progress in yards; below this a candidate is treated as blocked.</summary>
     private const float SnapEpsilon = 0.05f;
@@ -228,6 +229,8 @@ public sealed class NavmeshPathfinder : IDisposable
         public float EndGapYd;
         /// <summary>Yards the resolver moved the requested destination to put it on the mesh.</summary>
         public float ResolveShiftYd;
+        /// <summary>The live player's stale start height was replaced by the surface at their XY.</summary>
+        public bool StartHeightRecovered;
         /// <summary>Corridor band half-width in tiles the final attempt used.</summary>
         public int CorridorRadius;
         /// <summary>Times the band was widened after a stalled search.</summary>
@@ -240,6 +243,8 @@ public sealed class NavmeshPathfinder : IDisposable
         public float RetargetDropYd;
         /// <summary>The escalation was skipped because this destination stalled moments ago.</summary>
         public bool StallMemoHit;
+        /// <summary>The smoothed path was replaced with a connected polygon corridor.</summary>
+        public bool CorridorFallback;
     }
 
     // world == null makes a disk-only pathfinder: it answers over already-baked
@@ -286,16 +291,33 @@ public sealed class NavmeshPathfinder : IDisposable
             return TryGetHeightCore(worldX, worldY, out z);
     }
 
+    /// <summary>Resolves the player's missing height using the same floor rules as route starts.</summary>
+    public bool TryResolvePlayerPosition(Vector3 hint, bool indoors, out Vector3 position, out long polyRef)
+    {
+        lock (queryGate)
+        {
+            tiles.EnsureTilesForSegment(hint, hint);
+            tiles.Lock.EnterReadLock();
+            try
+            {
+                filter.BeginQuery();
+                return resolver.TryResolve(hint, indoors, out polyRef, out position, ContinuityHint(hint)) &&
+                    WithinEndpointExtents(hint, position, NavmeshEndpointResolver.VerticalExtentFar);
+            }
+            finally { tiles.Lock.ExitReadLock(); }
+        }
+    }
+
     private bool TryGetHeightCore(float worldX, float worldY, out float z)
     {
         z = 0f;
         Vector3 wow = new(worldX, worldY, 0f);
 
-        NavmeshCoords.GetTileIndex(worldX, worldY, out int tx, out int tz);
-        if (tiles.IsTileOnDisk(tx, tz))
-        {
-            tiles.EnsureTilesForSegment(wow, wow);
-        }
+        // Always request the endpoint ring. The tile containing the point can
+        // be a certified empty tile while a nearby walkable tile is still
+        // within the query extents; EnsureTilesForSegment handles that case by
+        // requesting edge-adjacent tiles and does not bake absent disk tiles.
+        tiles.EnsureTilesForSegment(wow, wow);
 
         // Horizontal box tight to the point; vertical box tall enough to span
         // any WoW column so a z=0 query still lands on the surface.
@@ -356,12 +378,9 @@ public sealed class NavmeshPathfinder : IDisposable
         wowPoint = wowPointHint;
         polyRef = 0;
 
-        NavmeshCoords.GetTileIndex(wowPointHint.X, wowPointHint.Y, out int tx, out int tz);
-        if (!tiles.IsTileOnDisk(tx, tz))
-        {
-            return false;
-        }
-
+        // Do not reject an empty point tile before asking the cache to load its
+        // endpoint ring. The nearest walkable polygon may live in an adjacent
+        // tile, especially at coastlines and tile seams.
         tiles.EnsureTilesForSegment(wowPointHint, wowPointHint);
 
         Vector3 rc = NavmeshCoords.ToRc(wowPointHint);
@@ -434,10 +453,9 @@ public sealed class NavmeshPathfinder : IDisposable
                 return Fail(NavmeshPathFailureReason.OutsideCertifiedCoverage, startTile, endTile, startTile);
             if (!runtimeCoverage.ContainsExpectedTile(endTile.X, endTile.Z))
                 return Fail(NavmeshPathFailureReason.OutsideCertifiedCoverage, startTile, endTile, endTile);
-            if (runtimeCoverage.ContainsVerifiedEmptyTile(startTile.X, startTile.Z))
-                return Fail(NavmeshPathFailureReason.VerifiedEmptyNavmeshTile, startTile, endTile, startTile);
-            if (runtimeCoverage.ContainsVerifiedEmptyTile(endTile.X, endTile.Z))
-                return Fail(NavmeshPathFailureReason.VerifiedEmptyNavmeshTile, startTile, endTile, endTile);
+            // A point just across a tile seam may snap within the permitted
+            // endpoint extents to an adjacent walkable tile. Empty is a final
+            // failure classification only after that endpoint ring is queried.
         }
 
         int bakedBefore = tiles.TilesBakedThisSession;
@@ -451,17 +469,30 @@ public sealed class NavmeshPathfinder : IDisposable
         try
         {
             long t1 = Stopwatch.GetTimestamp();
+            bool destinationHeightUnknown = wowTo.Z == 0 || options.DestinationHeightInferred;
+            Vector3 destinationHint = destinationHeightUnknown ? new(wowTo.X, wowTo.Y, 0) : wowTo;
 
-            if (!resolver.TryResolve(wowFrom, startIndoors, out long startRef, out Vector3 resolvedFrom,
-                    ContinuityHint(wowFrom)) ||
-                !resolver.TryResolve(wowTo, null, out long endRef, out Vector3 resolvedTo))
+            bool startResolved = resolver.TryResolve(wowFrom, startIndoors, out long startRef, out Vector3 resolvedFrom,
+                ContinuityHint(wowFrom));
+            if (runtimeCoverage is not null)
+            {
+                startResolved &= WithinEndpointExtents(wowFrom, resolvedFrom, NavmeshEndpointResolver.VerticalExtentFar);
+                if (!startResolved && options.AllowInferredStartRecovery && startIndoors == false && wowFrom.Z != 0 &&
+                    tiles.GetTileStatus(startTile.X, startTile.Z) == NavmeshRuntimeTileStatus.Loaded &&
+                    resolver.TryResolveUniqueSurface(wowFrom, out startRef, out resolvedFrom))
+                {
+                    startResolved = true;
+                    LastStats.StartHeightRecovered = true;
+                }
+            }
+
+            if (!startResolved ||
+                !resolver.TryResolve(destinationHint, null, out long endRef, out Vector3 resolvedTo, resolvedFrom.Z))
             {
                 LastStats.ResolveMs = Stopwatch.GetElapsedTime(t1).TotalMilliseconds;
                 return Fail(ClassifyEndpointFailure(startTile, endTile), startTile, endTile,
                     FindAffectedEndpoint(startTile, endTile));
             }
-
-            lastResolvedFrom = resolvedFrom;
 
             LastStats.ResolveMs = Stopwatch.GetElapsedTime(t1).TotalMilliseconds;
 
@@ -479,14 +510,14 @@ public sealed class NavmeshPathfinder : IDisposable
 
             long t2 = Stopwatch.GetTimestamp();
             List<long> pointRefs = [];
-            List<Vector3>? rcPoints = FindRcPath(startRef, endRef, ref rcStart, ref rcEnd, pointRefs);
+            List<Vector3>? rcPoints = FindRcPath(startRef, endRef, ref rcStart, ref rcEnd, pointRefs,
+                destinationHeightUnknown);
             LastStats.FindMs = Stopwatch.GetElapsedTime(t2).TotalMilliseconds;
 
             // A retarget moves an endpoint onto a surface that is actually
             // connected, so the arrival check has to measure against it - and
-            // a corrected start is the better memory for the next query.
+            // a corrected start can become continuity memory once validated.
             resolvedTo = NavmeshCoords.ToWow(rcEnd);
-            lastResolvedFrom = NavmeshCoords.ToWow(rcStart);
 
             if (rcPoints == null || rcPoints.Count == 0)
             {
@@ -494,11 +525,27 @@ public sealed class NavmeshPathfinder : IDisposable
             }
 
             // Reject wide endpoint substitutions outside the original near
-            // extents. Certified Forever also disables floor retarget below.
-            if (runtimeCoverage is not null &&
-                (!WithinEndpointExtents(wowFrom, NavmeshCoords.ToWow(rcStart)) ||
-                 !WithinEndpointExtents(wowTo, resolvedTo)))
-                return Fail(NavmeshPathFailureReason.NoWalkableSurface, startTile, endTile, null);
+            // extents. Explicit destination heights remain strict; a height
+            // inferred from the mesh and the live player start may use the
+            // resolver's bounded far snap. Only an unknown destination may
+            // select another reachable floor in a certified Forever cache.
+            if (runtimeCoverage is not null)
+            {
+                Vector3 snappedFrom = NavmeshCoords.ToWow(rcStart);
+                Vector3 startHint = LastStats.StartHeightRecovered ? new(wowFrom.X, wowFrom.Y, 0) : wowFrom;
+                bool startWithinExtents = WithinEndpointExtents(startHint, snappedFrom,
+                    NavmeshEndpointResolver.VerticalExtentFar);
+                bool endWithinExtents = WithinEndpointExtents(destinationHint, resolvedTo, EndpointHeightSnapToleranceYd);
+                if (!startWithinExtents || !endWithinExtents)
+                {
+                    logger.LogWarning(
+                        "Navmesh rejected resolved endpoints: start ({FromX},{FromY},{FromZ}) -> ({ResolvedFromX},{ResolvedFromY},{ResolvedFromZ}), " +
+                        "destination ({ToX},{ToY},{ToZ}) -> ({ResolvedToX},{ResolvedToY},{ResolvedToZ}), inferred height={InferredHeight}.",
+                        wowFrom.X, wowFrom.Y, wowFrom.Z, snappedFrom.X, snappedFrom.Y, snappedFrom.Z,
+                        wowTo.X, wowTo.Y, wowTo.Z, resolvedTo.X, resolvedTo.Y, resolvedTo.Z, options.DestinationHeightInferred);
+                    return Fail(NavmeshPathFailureReason.NoWalkableSurface, startTile, endTile, null);
+                }
+            }
 
             long pathStartRef = pointRefs[0] != 0 ? pointRefs[0] : startRef;
 
@@ -524,9 +571,18 @@ public sealed class NavmeshPathfinder : IDisposable
                 // jump below a bridge. Follow connected surfaces from the
                 // resolved start instead. If the spline leaves the corridor,
                 // follow the existing Detour polygon corridor instead.
-                if (!TryFollowConnectedSurface(smoothed, pathStartRef, out List<Vector3> connected) &&
-                    !TryFollowDetourCorridor(pathStartRef, rcStart, rcEnd, out connected))
-                    return Fail(NavmeshPathFailureReason.PathUnreachable, startTile, endTile, null);
+                if (!TryFollowConnectedSurface(smoothed, pathStartRef, out List<Vector3> connected))
+                {
+                    LastStats.CorridorFallback = true;
+                    if (!TryFollowDetourCorridor(pathStartRef, rcStart, rcEnd, out connected, out List<long> corridorRefs))
+                        return Fail(NavmeshPathFailureReason.PathUnreachable, startTile, endTile, null);
+                    // The corridor replaces the entire spline, including all
+                    // previously inset corners. Restore clearance on this path
+                    // too; a reachable funnel hugging a wall is not a trackable
+                    // keyboard route. Validate both adjacent legs for each push.
+                    ApplyConnectedEdgeMargin(connected, corridorRefs, options.EdgeMarginYards);
+                    RelaxConnectedCorridor(connected, corridorRefs, options.EdgeMarginYards);
+                }
                 smoothed = connected;
             }
             LastStats.SmoothMs = Stopwatch.GetElapsedTime(t3).TotalMilliseconds;
@@ -551,6 +607,15 @@ public sealed class NavmeshPathfinder : IDisposable
             {
                 RecordFailure(NavmeshPathFailureReason.PathUnreachable, startTile, endTile, null);
             }
+            else
+            {
+                // A failed diagnostic/API query on another floor is not an
+                // observation of where the live player has been walking.
+                lastResolvedFrom = NavmeshCoords.ToWow(rcStart);
+                if (LastStats.StartHeightRecovered)
+                    logger.LogInformation("Recovered live player start height at ({X},{Y}): {PreviousZ:F2} -> {SurfaceZ:F2}.",
+                        wowFrom.X, wowFrom.Y, wowFrom.Z, lastResolvedFrom.Value.Z);
+            }
             return new Path(wowPoints);
         }
         finally
@@ -559,10 +624,14 @@ public sealed class NavmeshPathfinder : IDisposable
         }
     }
 
-    private static bool WithinEndpointExtents(Vector3 requested, Vector3 resolved) =>
+    private static bool WithinEndpointExtents(Vector3 requested, Vector3 resolved, float maxVerticalSnapYd) =>
         MathF.Abs(requested.X - resolved.X) <= NavmeshEndpointResolver.HorizontalExtent &&
         MathF.Abs(requested.Y - resolved.Y) <= NavmeshEndpointResolver.HorizontalExtent &&
-        (requested.Z == 0 || MathF.Abs(requested.Z - resolved.Z) <= NavmeshEndpointResolver.VerticalExtentNear);
+        (requested.Z == 0 || MathF.Abs(requested.Z - resolved.Z) <= maxVerticalSnapYd);
+
+    // A route destination carries the route author/server's intended height.
+    // Preserve a tight bound so a Forever query cannot silently switch floors.
+    private const float EndpointHeightSnapToleranceYd = NavmeshEndpointResolver.VerticalExtentNear + 0.25f;
 
     // Called only inside queryGate and tiles.Lock's read section. Every sample
     // is projected onto a surface reached from its predecessor, never onto a
@@ -616,11 +685,12 @@ public sealed class NavmeshPathfinder : IDisposable
     private bool VisitedPolygonsCoverSegment(Vector3 from, Vector3 to, ReadOnlySpan<long> visited)
     {
         // At world coordinates up to 17k, float ULP is at most 0.001953125 yd.
-        // Two ULP cover a rounded portal corner; 0.004 yd is < 1/64 voxel.
+        // A 0.01yd edge expansion bridges sub-centimeter gaps between adjacent
+        // portal polygons while remaining far below one navmesh cell (0.267yd).
         // Clip in double precision against only the portal-connected polygons
         // visited by MoveAlongSurface. Their interval union must cover the
         // whole straight segment: sliding around a wall cannot pass this check.
-        const double tolerance = 0.004;
+        const double tolerance = 0.01;
         Span<(double Start, double End)> intervals = stackalloc (double, double)[512];
         int count = 0;
         foreach (long polyRef in visited)
@@ -665,9 +735,16 @@ public sealed class NavmeshPathfinder : IDisposable
         return false;
     }
 
-    private bool TryFollowDetourCorridor(long startRef, Vector3 start, Vector3 end, out List<Vector3> points)
+    private bool TryFollowDetourCorridor(long startRef, Vector3 start, Vector3 end,
+        out List<Vector3> points, out List<long> pointRefs)
+        => TryFollowDetourCorridor(startRef, start, end, false, out points, out pointRefs) ||
+           TryFollowDetourCorridor(startRef, start, end, true, out points, out pointRefs);
+
+    private bool TryFollowDetourCorridor(long startRef, Vector3 start, Vector3 end, bool exactPortals,
+        out List<Vector3> points, out List<long> pointRefs)
     {
         points = [start];
+        pointRefs = [startRef];
         Span<long> corridor = stackalloc long[MaxPolyPath];
         Span<long> visited = stackalloc long[512];
         if (!query.FindNearestPoly(end, new Vector3(0.1f, 0.5f, 0.1f), filter, out long endRef, out _, out _).Succeeded() ||
@@ -683,36 +760,204 @@ public sealed class NavmeshPathfinder : IDisposable
         for (int iteration = 0; iteration < MaxPolyPath * 16 && count > 0; iteration++)
         {
             if (DtPathUtils.InRange(current, end, 0.01f, NavmeshEndpointResolver.VerticalExtentNear))
+            {
                 return Vector3.Distance(current, end) <= PathTargetReachedToleranceYards;
-            if (!DtPathUtils.GetSteerTarget(query, current, end, 0.01f, corridor, count,
-                    out var steer, out int flags, out _) ||
+            }
+            Vector3 steer;
+            int flags;
+            bool hasSteer;
+            if (exactPortals)
+                hasSteer = TryGetCorridorSteerTarget(current, end, corridor[..count], out steer, out flags);
+            else
+            {
+                hasSteer = DtPathUtils.GetSteerTarget(query, current, end, 0.01f, corridor, count,
+                    out var standardSteer, out flags, out _);
+                steer = standardSteer;
+            }
+            if (!hasSteer ||
                 (flags & DtStraightPathFlags.DT_STRAIGHTPATH_OFFMESH_CONNECTION) != 0)
+            {
+                logger.LogDebug("Corridor steer failed: {Current} -> {End}, flags {Flags}, count {Count}, iteration {Iteration}", current, end, flags, count, iteration);
                 return false;
+            }
             Vector3 delta = (Vector3)steer - current;
             float distance = delta.Length();
             if (distance == 0) return false;
+            // A steer point can be a narrow portal corner less than one step
+            // away. Overshooting it cuts across the wall before the next
+            // corridor update and makes a connected route appear unreachable.
             bool last = (flags & DtStraightPathFlags.DT_STRAIGHTPATH_END) != 0;
-            Vector3 desired = current + delta * (last && distance < step ? 1 : step / distance);
+            float travel = exactPortals
+                ? last ? MathF.Min(step, distance) : MathF.Min(step, MathF.Max(0, distance - 0.005f))
+                : last && distance < step ? distance : step;
+            Vector3 desired = current + delta * (travel / distance);
             DtStatus moved = query.MoveAlongSurface(corridor[0], current, desired, filter, out Vector3 next,
                 visited, out int visitedCount, visited.Length);
             if (!moved.Succeeded() || moved.Has(DtStatus.DT_BUFFER_TOO_SMALL) || visitedCount == 0 ||
                 !VisitedPolygonsCoverSegment(current, next, visited[..visitedCount]))
+            {
+                logger.LogDebug("Corridor movement failed: {From} -> {Next}, desired {Desired}, visited {Visited}, iteration {Iteration}", current, next, desired, visitedCount, iteration);
                 return false;
+            }
             count = DtPathUtils.MergeCorridorStartMoved(corridor, count, corridor.Length, visited, visitedCount);
             count = DtPathUtils.FixupShortcuts(corridor, count, query);
             if (!query.ClosestPointOnPoly(corridor[0], next, out Vector3 surface, out _).Succeeded() ||
                 MathF.Abs(next.X - surface.X) > 0.004f || MathF.Abs(next.Z - surface.Z) > 0.004f ||
                 !VisitedPolygonsCoverSegment(current, surface, visited[..visitedCount]))
+            {
+                logger.LogDebug("Corridor projection failed: {From} -> {Next} -> {Surface}, visited {Visited}, iteration {Iteration}", current, next, surface, visitedCount, iteration);
                 return false;
+            }
             if (Vector3.DistanceSquared(current, surface) < 1e-8f)
             {
-                if (++stalled >= 8) return false;
+                if (++stalled >= 8)
+                {
+                    logger.LogDebug("Corridor stalled: {Current} -> {Steer}, desired {Desired}, count {Count}, iteration {Iteration}", current, steer, desired, count, iteration);
+                    return false;
+                }
             }
             else stalled = 0;
             current = surface;
             points.Add(current);
+            pointRefs.Add(corridor[0]);
+        }
+        logger.LogDebug("Corridor iterations exhausted at {Current}, count {Count}", current, count);
+        return false;
+    }
+
+    private bool TryGetCorridorSteerTarget(Vector3 current, Vector3 end, Span<long> corridor,
+        out Vector3 steer, out int flags)
+    {
+        steer = default;
+        flags = 0;
+        Span<DtStraightPath> corners = stackalloc DtStraightPath[3];
+        if (!query.FindStraightPath(current, end, corridor, corridor.Length, corners,
+                out int count, corners.Length, 0).Succeeded())
+            return false;
+        for (int i = 0; i < count; i++)
+        {
+            Vector3 candidate = corners[i].pos;
+            int next = corridor.IndexOf(corners[i].refs);
+            if (next > 0)
+                candidate = ClampToActualPortal(corridor[next - 1], corridor[next], candidate);
+            int portalCount = next > 0 ? next : corridor.Length - 1;
+            for (int portal = 1; portal <= portalCount; portal++)
+            {
+                Vector3 clamped = ClampToActualPortal(corridor[portal - 1], corridor[portal], candidate, current);
+                if (clamped == candidate) continue;
+                candidate = clamped;
+                break;
+            }
+            if ((corners[i].flags & DtStraightPathFlags.DT_STRAIGHTPATH_OFFMESH_CONNECTION) == 0 &&
+                DtPathUtils.InRange(candidate, current, 0.01f, 1000f))
+                continue;
+            candidate.Y = current.Y;
+            steer = candidate;
+            flags = corners[i].flags;
+            return true;
         }
         return false;
+    }
+
+    // Detour compresses external portal limits to bytes. On a long tile edge
+    // the decoded interval can extend beyond the neighbour's actual polygon
+    // (0.26yd in the recorded Desolace route). Funnel corners must be inside
+    // the overlap of BOTH polygon edges, not just that quantized interval.
+    private Vector3 ClampToActualPortal(long fromRef, long toRef, Vector3 corner, Vector3? origin = null)
+    {
+        if (!tiles.NavMesh.GetTileAndPolyByRef(fromRef, out DtMeshTile fromTile, out DtPoly from).Succeeded() ||
+            !tiles.NavMesh.GetTileAndPolyByRef(toRef, out DtMeshTile toTile, out DtPoly to).Succeeded())
+            return corner;
+        for (int k = from.firstLink; k != DtDetour.DT_NULL_LINK; k = fromTile.links[k].next)
+        {
+            DtLink link = fromTile.links[k];
+            if (link.refs != toRef || link.side == 0xff) continue;
+            Vector3 a = Vertex(fromTile, from.verts[link.edge]);
+            Vector3 b = Vertex(fromTile, from.verts[(link.edge + 1) % from.vertCount]);
+            Vector3 edge = b - a;
+            float lengthSq = edge.X * edge.X + edge.Z * edge.Z;
+            if (lengthSq == 0) continue;
+            for (int j = to.firstLink; j != DtDetour.DT_NULL_LINK; j = toTile.links[j].next)
+            {
+                DtLink back = toTile.links[j];
+                if (back.refs != fromRef) continue;
+                Vector3 c = Vertex(toTile, to.verts[back.edge]);
+                Vector3 d = Vertex(toTile, to.verts[(back.edge + 1) % to.vertCount]);
+                float Project(Vector3 v) => ((v.X - a.X) * edge.X + (v.Z - a.Z) * edge.Z) / lengthSq;
+                float tc = Project(c), td = Project(d);
+                float low = MathF.Max(0, MathF.Min(tc, td));
+                float high = MathF.Min(1, MathF.Max(tc, td));
+                if (low > high) continue;
+                if (origin is Vector3 start)
+                {
+                    Vector3 direction = corner - start;
+                    float denominator = direction.X * edge.Z - direction.Z * edge.X;
+                    if (MathF.Abs(denominator) < 1e-8f) return corner;
+                    float distance = ((a.X - start.X) * edge.Z - (a.Z - start.Z) * edge.X) / denominator;
+                    if (distance < 0 || distance > 1) return corner;
+                    float crossing = Project(start + direction * distance);
+                    if (crossing >= low && crossing <= high) return corner;
+                    float inset = MathF.Min(0.75f / MathF.Sqrt(lengthSq), (high - low) * 0.5f);
+                    return Vector3.Lerp(a, b, Math.Clamp(crossing, low + inset, high - inset));
+                }
+                float cornerInset = MathF.Min(0.75f / MathF.Sqrt(lengthSq), (high - low) * 0.5f);
+                float t = Math.Clamp(Project(corner), low + cornerInset, high - cornerInset);
+                return Vector3.Lerp(a, b, t);
+            }
+        }
+        return corner;
+
+        static Vector3 Vertex(DtMeshTile tile, int index) =>
+            new(tile.data.verts[index * 3], tile.data.verts[index * 3 + 1], tile.data.verts[index * 3 + 2]);
+    }
+
+    private void ApplyConnectedEdgeMargin(List<Vector3> points, List<long> pointRefs, float margin)
+    {
+        if (margin <= 0) return;
+        for (int pass = 0; pass < EdgeMarginMaxIterations; pass++)
+        for (int i = 1; i + 1 < points.Count; i++)
+        {
+            if (!TryPushFromEdge(pointRefs[i], points[i], margin, out Vector3 pushed, out long pushedRef))
+                continue;
+            if (!TryFollowConnectedSurface([points[i - 1], pushed, points[i + 1]], pointRefs[i - 1], out _))
+                continue;
+            points[i] = pushed;
+            pointRefs[i] = pushedRef;
+            LastStats.PushedPoints++;
+        }
+    }
+
+    private void RelaxConnectedCorridor(List<Vector3> points, List<long> pointRefs, float margin)
+    {
+        // Independent wall pushes can introduce sub-yard zigzags. A keyboard
+        // follower brakes for those wiggles even on otherwise gentle terrain.
+        // Relax locally, accepting only connected chords and preserving wall
+        // clearance; a global spline would cut the same corner again.
+        Span<long> visited = stackalloc long[32];
+        for (int pass = 0; pass < CorridorRelaxPasses; pass++)
+        for (int j = 1; j + 1 < points.Count; j++)
+        {
+            int i = pass % 2 == 0 ? j : points.Count - 1 - j;
+            Vector3 target = (points[i - 1] + 2 * points[i] + points[i + 1]) * 0.25f;
+            if (Distance2D(target, points[i]) < 0.002f) continue;
+            DtStatus moved = query.MoveAlongSurface(pointRefs[i], points[i], target, filter,
+                out Vector3 candidate, visited, out int count, visited.Length);
+            if (!moved.Succeeded() || moved.Has(DtStatus.DT_BUFFER_TOO_SMALL) || count == 0 ||
+                MathF.Abs(candidate.X - target.X) > 0.004f || MathF.Abs(candidate.Z - target.Z) > 0.004f)
+                continue;
+            long candidateRef = visited[count - 1];
+            if (!query.GetPolyHeight(candidateRef, candidate, out float height).Succeeded()) continue;
+            candidate.Y = height;
+            if (margin > 0 &&
+                (!query.FindDistanceToWall(pointRefs[i], points[i], margin, filter, out float previousClearance, out _, out _).Succeeded() ||
+                 !query.FindDistanceToWall(candidateRef, candidate, margin, filter, out float clearance, out _, out _).Succeeded() ||
+                 clearance + 0.001f < previousClearance))
+                continue;
+            if (!TryFollowConnectedSurface([points[i - 1], candidate, points[i + 1]], pointRefs[i - 1], out _))
+                continue;
+            points[i] = candidate;
+            pointRefs[i] = candidateRef;
+        }
     }
 
     private Path? Fail(NavmeshPathFailureReason reason, NavmeshTileCoordinate start,
@@ -801,7 +1046,7 @@ public sealed class NavmeshPathfinder : IDisposable
     }
 
     private List<Vector3>? FindRcPath(long startRef, long endRef, ref Vector3 rcStart, ref Vector3 rcEnd,
-        List<long> pointRefs)
+        List<long> pointRefs, bool destinationHeightUnknown)
     {
         long[] polyBuffer = ArrayPool<long>.Shared.Rent(MaxPolyPath);
         DtStraightPath[] straightBuffer = ArrayPool<DtStraightPath>.Shared.Rent(MaxStraightPath);
@@ -837,18 +1082,12 @@ public sealed class NavmeshPathfinder : IDisposable
                     break;
                 }
 
-                if (memoHit)
-                {
-                    LastStats.StallMemoHit = true;
-                    break;
-                }
-
                 // A destination that arrived without a trustworthy height can
                 // sit on a roof or ledge stacked over the floor the caller
                 // meant, and no amount of loaded tiles connects to it. Re-aim
                 // at the nearest surface in the same column the start can
                 // actually reach, before spending anything on a wider band.
-                if (runtimeCoverage is null && !retargeted &&
+                if ((runtimeCoverage is null || destinationHeightUnknown) && !retargeted &&
                     TryRetargetReachable(startRef, rcStart, ref rcEnd, ref endRef,
                         polyBuffer, straightBuffer))
                 {
@@ -870,6 +1109,15 @@ public sealed class NavmeshPathfinder : IDisposable
                     points.Clear();
                     pointRefs.Clear();
                     continue;
+                }
+
+                // A strict-height failure and an unknown-height query can
+                // initially resolve to the same roof. Probe the unknown
+                // destination's reachable floors before reusing that failure.
+                if (memoHit)
+                {
+                    LastStats.StallMemoHit = true;
+                    break;
                 }
 
                 if (!corridorWidenEnabled || corridorRadius >= maxCorridorTileRadius)

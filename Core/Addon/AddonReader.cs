@@ -69,11 +69,11 @@ public sealed partial class AddonReader : IAddonReader
             if (DataReady.IsSet || BotReady.IsSet) return string.Empty;
             if (!IsForeverClient(reader.Data)) return IncompleteReason;
             ProbeObservation? probe = probeCapture?.ProbeObservation;
-            if (probe?.Health is null || probe.Power is null)
+            if (restrictedMode && (probe?.Health is null || probe.Power is null))
                 return "请显示 /fhprobe 面板并保持生命、资源条可见";
             if (GetElapsedTime(GlobalTime.LastChanged) >= TimeSpan.FromSeconds(1))
                 return "插件帧已停止更新，请确认游戏与插件仍在运行";
-            if (!HasRestrictedWorldStateInitialized())
+            if (!HasWorldStateInitialized())
                 return "地图、职业或坐标数据尚未就绪";
             return "无限服核心运行数据尚未就绪";
         }
@@ -84,11 +84,9 @@ public sealed partial class AddonReader : IAddonReader
 
     private int previousGlobalTime;
 
-    private int lastTargetGuid = -1;
     private int lastDeathQueueCellValue;
     public string TargetName { get; private set; } = string.Empty;
 
-    private int lastMouseOverId = -1;
     public string MouseOverName { get; private set; } = string.Empty;
 
     /// <summary>Copies the decoded addon cells for lossless future reinterpretation.</summary>
@@ -168,7 +166,17 @@ public sealed partial class AddonReader : IAddonReader
         long lastUpdate = GlobalTime.LastChanged;
 
         if (!GlobalTime.Updated(reader))
+        {
+            // Invalid sentinels leave the last decoded cells untouched. This
+            // applies to unrestricted clients too: old coordinates must not
+            // keep movement enabled while capture is black or frozen.
+            if (GetElapsedTime(GlobalTime.LastChanged) >= TimeSpan.FromSeconds(1))
+            {
+                DataReady.Reset();
+                BotReady.Reset();
+            }
             return;
+        }
 
         AvgUpdateLatency = GetElapsedTime(lastUpdate).TotalMilliseconds;
 
@@ -230,7 +238,17 @@ public sealed partial class AddonReader : IAddonReader
             // state and action usability are intentionally excluded because
             // the Forever client publishes sentinels for those cells.
             UpdateRestrictedSafeReaders(reader);
-            UpdateTargetNames(restricted: true);
+            // Other restricted cells do not imply that the independent aura
+            // masks are unavailable. Keep those masks current when readable.
+            if (!HasRestrictedAuras(reader.Data))
+            {
+                foreach (IReader current in readers)
+                {
+                    if (current is BuffStatus<IPlayer> or BuffStatus<IFocus> or TargetDebuffStatus)
+                        current.Update(reader);
+                }
+            }
+            UpdateTargetNames();
             CompleteQueueReinitialization();
             if (CanStartRestrictedBot()) BotReady.Set();
             else BotReady.Reset();
@@ -243,13 +261,19 @@ public sealed partial class AddonReader : IAddonReader
             span[i].Update(reader);
         }
 
-        UpdateTargetNames(restricted: false);
+        UpdateTargetNames();
 
         // Queue readers are useful metadata, but they are not required to accept
         // a live frame. In particular, some clients delay or omit queue headers;
         // keep consuming them in the background without holding Init/Start hostage.
         CompleteQueueReinitialization();
 
+        if (IsForeverClient(reader.Data) && !HasWorldStateInitialized())
+        {
+            DataReady.Reset();
+            BotReady.Reset();
+            return;
+        }
         DataReady.Set();
         BotReady.Set();
     }
@@ -284,23 +308,16 @@ public sealed partial class AddonReader : IAddonReader
         }
     }
 
-    private void UpdateTargetNames(bool restricted)
+    private void UpdateTargetNames()
     {
-        if (lastTargetGuid != playerReader.TargetGuid)
-        {
-            lastTargetGuid = playerReader.TargetGuid;
-            TargetName = restricted ? string.Empty :
-                creatureDb.Entries.TryGetValue(playerReader.TargetId, out Creature target)
-                    ? target.Name : textReader.LastTargetName;
-        }
-
-        if (lastMouseOverId != playerReader.MouseOverId)
-        {
-            lastMouseOverId = playerReader.MouseOverId;
-            MouseOverName = restricted ? string.Empty :
-                creatureDb.Entries.TryGetValue(playerReader.MouseOverId, out Creature mouseOver)
-                    ? mouseOver.Name : string.Empty;
-        }
+        bool targetIsPlayer = (reader.GetInt(8) & (1 << 21)) != 0;
+        bool matchingName = targetIsPlayer && (!IsForeverClient(reader.Data) ||
+            textReader.LastTargetNameGuid == playerReader.TargetGuid);
+        TargetName = matchingName ? textReader.LastTargetName :
+            playerReader.TargetId > 0 && creatureDb.Entries.TryGetValue(playerReader.TargetId, out Creature target)
+                ? target.Name : string.Empty;
+        MouseOverName = playerReader.MouseOverId > 0 && creatureDb.Entries.TryGetValue(playerReader.MouseOverId, out Creature mouseOver)
+            ? mouseOver.Name : string.Empty;
     }
 
     private bool CanStartRestrictedBot()
@@ -308,12 +325,13 @@ public sealed partial class AddonReader : IAddonReader
         if (!IsForeverClient(reader.Data) || probeCapture?.ProbeObservation is not { Health: not null, Power: not null })
             return false;
         if (GetElapsedTime(GlobalTime.LastChanged) >= TimeSpan.FromSeconds(1)) return false;
-        return HasRestrictedWorldStateInitialized();
+        return HasWorldStateInitialized();
     }
 
-    private bool HasRestrictedWorldStateInitialized() =>
+    private bool HasWorldStateInitialized() =>
         playerReader.UIMapId.Value != 0 && playerReader.Class is not UnitClass.None &&
-        float.IsFinite(playerReader.MapX) && float.IsFinite(playerReader.MapY) &&
+        playerReader.WorldMapArea.UIMapId == playerReader.UIMapId.Value &&
+        ((reader.GetInt(100) & AddonBits.PositionKnownMask) != 0 || playerReader.MapX != 0 || playerReader.MapY != 0) &&
         playerReader.MapX is >= 0 and <= 100 && playerReader.MapY is >= 0 and <= 100;
 
     private static bool IsForeverClient(ReadOnlySpan<int> data) => data.Length > 46 && data[46] % 100 == 20;
@@ -334,7 +352,8 @@ public sealed partial class AddonReader : IAddonReader
     {
         const int restricted = 16777215;
         if (data.Length <= 90 || data[46] % 100 != 20) return false;
-        return data[10] == restricted || data[11] == restricted ||
+        return (data.Length > 100 && (data[100] & AddonBits.PetHealthPercentMask) != 0) ||
+            data[10] == restricted || data[11] == restricted ||
             data[12] == restricted || data[13] == restricted ||
             data[14] == restricted || data[15] == restricted ||
             data[18] == restricted || data[19] == restricted ||

@@ -84,6 +84,8 @@ public sealed class PPatherService : IDisposable
     public bool DiskOnly => search == null && activeMapId >= 0;
 
     private readonly Lock areaGridLock = new();
+    private readonly Lock foreverCoverageLock = new();
+    private readonly Dictionary<string, ForeverNavmeshRuntimeCoverage> validatedForeverCoverage = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, AreaGrid?> areaGrids = new();
     private readonly Dictionary<string, NavmeshPathfinder?> queryNavmesh = new();
     private readonly Dictionary<string, string> queryNavmeshIdentities = new();
@@ -620,10 +622,10 @@ public sealed class PPatherService : IDisposable
         return new Vector3(wma.ToMapY(world.Y), wma.ToMapX(world.X), world.Z);
     }
 
-    public Path DoSearch(SearchStrategy searchType)
+    public Path DoSearch(SearchStrategy searchType, bool destinationHeightInferred = false)
     {
         lock (routeQueryGate)
-            return DoSearchCore(searchType, null);
+            return DoSearchCore(searchType, null, destinationHeightInferred, allowInferredStartRecovery: false);
     }
 
     /// <summary>
@@ -633,24 +635,26 @@ public sealed class PPatherService : IDisposable
     /// </summary>
     public Path DoSearchAtLocations(Vector4 from, Vector4 to, SearchStrategy searchType,
         NavmeshPathQueryOverrides? navmeshOverrides = null,
-        bool? startIndoors = null, bool overrideStartIndoors = false)
+        bool? startIndoors = null, bool overrideStartIndoors = false,
+        bool destinationHeightInferred = false, bool allowInferredStartRecovery = false)
     {
         lock (routeQueryGate)
         {
             SetLocationsCore(from, to);
             lastStartIndoors = overrideStartIndoors ? startIndoors : null;
-            return DoSearchCore(searchType, navmeshOverrides);
+            return DoSearchCore(searchType, navmeshOverrides, destinationHeightInferred, allowInferredStartRecovery);
         }
     }
 
-    private Path DoSearchCore(SearchStrategy searchType, NavmeshPathQueryOverrides? navmeshOverrides)
+    private Path DoSearchCore(SearchStrategy searchType, NavmeshPathQueryOverrides? navmeshOverrides,
+        bool destinationHeightInferred, bool allowInferredStartRecovery)
     {
         SearchBegin?.Invoke();
         IsSearching = true;
         try
         {
             Path path = Engine == PathingEngine.Navmesh
-                ? NavmeshSearch(navmeshOverrides)
+                ? NavmeshSearch(navmeshOverrides, destinationHeightInferred, allowInferredStartRecovery)
                 : RequireGeometry().DoSearch(searchType);
             OnPathCreated?.Invoke(path);
             return path;
@@ -661,29 +665,36 @@ public sealed class PPatherService : IDisposable
         }
     }
 
-    private Path NavmeshSearch(NavmeshPathQueryOverrides? overrides)
+    private Path NavmeshSearch(NavmeshPathQueryOverrides? overrides, bool destinationHeightInferred,
+        bool allowInferredStartRecovery)
     {
         EnsureNavmeshPathfinder();
 
         Vector3 from = activeFrom.AsVector3();
         Vector3 to = activeTarget.AsVector3();
+        destinationHeightInferred |= to.Z == 0;
+
+        // A disk-only height sample can be a basement or a nearby ledge. It is
+        // not an authored destination floor. Resolve unknown destinations in
+        // the endpoint column using the start surface as the height hint.
+        if (search is null && destinationHeightInferred)
+            to.Z = 0;
 
         // Callers that bypass ToWorldZ (raw WorldRoute) pass z=0. The navmesh
         // column scan alone would pick the highest poly - which can be a tree
         // canopy or roof. Seed the height with the spot-geometry surface
         // heuristics (canopy/terrain preference) first; the resolver then only
-        // needs its small vertical extents. Disk-only runs have no geometry to
-        // ask, so they fall back to the navmesh surface via TryGetHeight.
-        if (from.Z == 0)
+        // needs its small vertical extents. Disk-only runs leave unknown Z at
+        // zero for the floor-aware endpoint resolver instead of sampling the
+        // polygon closest to world height zero.
+        if (from.Z == 0 && search is not null)
         {
-            from = search?.CreateWorldLocation(from.X, from.Y, 0, (int)activeMapId, lastStartIndoors).AsVector3()
-                ?? NavmeshWorldLocation(from.X, from.Y, 0, activeMapId).AsVector3();
+            from = search.CreateWorldLocation(from.X, from.Y, 0, (int)activeMapId, lastStartIndoors).AsVector3();
         }
 
-        if (to.Z == 0)
+        if (to.Z == 0 && search is not null)
         {
-            to = search?.CreateWorldLocation(to.X, to.Y, 0, (int)activeMapId, null).AsVector3()
-                ?? NavmeshWorldLocation(to.X, to.Y, 0, activeMapId).AsVector3();
+            to = search.CreateWorldLocation(to.X, to.Y, 0, (int)activeMapId, null).AsVector3();
         }
 
         bool overrideJitter = overrides.HasValue && overrides.Value.OverrideJitter;
@@ -695,7 +706,8 @@ public sealed class PPatherService : IDisposable
             : PathEdgeMarginYards ?? queryOptions.EdgeMargin;
 
         NavmeshPathQueryResult result = navmeshPathfinder.FindPathWithResult(from, to, lastStartIndoors,
-            new NavmeshPathQueryOptions(jitterYards, jitterSeed, edgeMarginYards));
+            new NavmeshPathQueryOptions(jitterYards, jitterSeed, edgeMarginYards, destinationHeightInferred,
+                allowInferredStartRecovery));
         Volatile.Write(ref latestNavmeshQueryResult, result);
         // The legacy vector-array route API has no partial-path flag. Do not
         // present an unreachable Forever route as a successful movement order.
@@ -1058,11 +1070,43 @@ public sealed class PPatherService : IDisposable
         int cacheBuild = ResolveForeverCacheBuild(continent);
         ForeverNavmeshBakeProfile profile = ForeverNavmeshBakeProfile.Create(continent,
             dataConfig.ClientProduct, cacheBuild, bakeOptions);
-        if (queryOptions.ForeverRegion is { } region)
-            return ForeverNavmeshCacheManifest.ReadCoverageForRegion(cacheDir, profile.ClientProduct,
-                profile.ClientBuild, profile.SettingsHash, (int)expectedMapId, profile.Continent, region);
-        return ForeverNavmeshCacheManifest.ReadCoverageForRuntime(cacheDir, profile.ClientProduct,
-            profile.ClientBuild, profile.SettingsHash, (int)expectedMapId, profile.Continent);
+        string cacheIdentity = System.IO.Path.GetFullPath(cacheDir);
+        string scopeIdentity = queryOptions.ForeverRegion is { } region
+            ? $"region:{region.MapId}:{region.Continent}:{region.ManifestSha256}:" +
+              $"{string.Join(',', region.SourceAdts.Select(static pair => pair == null ? "" : string.Join('_', pair)))}:" +
+              string.Join(',', region.Tiles.Select(static pair => pair == null ? "" : string.Join('_', pair)))
+            : "continent";
+        string validationIdentity = string.Join("|", cacheIdentity, profile.ClientProduct,
+            profile.ClientBuild.ToString(CultureInfo.InvariantCulture), profile.SettingsHash,
+            ((int)expectedMapId).ToString(CultureInfo.InvariantCulture), profile.Continent, scopeIdentity);
+
+        // Cache only the validated index. Opening/hash-checking/deserializing
+        // every DNM here stalls the first route for an entire continent; tile
+        // bytes are already checked by NavmeshTileCache when actually loaded.
+        lock (foreverCoverageLock)
+        {
+            if (validatedForeverCoverage.TryGetValue(validationIdentity, out ForeverNavmeshRuntimeCoverage? cached))
+            {
+                logger.LogDebug("Reusing validated Forever navmesh coverage for {Continent} (MapID {MapId}).",
+                    continent, (int)expectedMapId);
+                return cached;
+            }
+
+            long started = GetTimestamp();
+            logger.LogInformation(
+                "Reading navmesh coverage index for {Continent} (MapID {MapId}) from {CacheDir}; DNM tiles are verified on demand.",
+                continent, (int)expectedMapId, cacheIdentity);
+            ForeverNavmeshRuntimeCoverage coverage = queryOptions.ForeverRegion is { } configuredRegion
+                ? ForeverNavmeshCacheManifest.ReadCoverageIndexForRegion(cacheDir, profile.ClientProduct,
+                    profile.ClientBuild, profile.SettingsHash, (int)expectedMapId, profile.Continent, configuredRegion)
+                : ForeverNavmeshCacheManifest.ReadCoverageIndexForRuntime(cacheDir, profile.ClientProduct,
+                    profile.ClientBuild, profile.SettingsHash, (int)expectedMapId, profile.Continent);
+            validatedForeverCoverage[validationIdentity] = coverage;
+            logger.LogInformation(
+                "Navmesh coverage index for {Continent} ready in {ElapsedMs:F0} ms ({BakedTiles} baked, {EmptyTiles} verified empty); tile contents load only near queries.",
+                continent, GetElapsedTime(started).TotalMilliseconds, coverage.BakedTiles.Count, coverage.EmptyTiles.Count);
+            return coverage;
+        }
     }
 
     /// <summary>
@@ -1138,7 +1182,7 @@ public sealed class PPatherService : IDisposable
         navmeshMapId = activeMapId;
         navmeshCacheIdentity = cacheIdentity;
 
-        int bakedTiles = CountBakedTiles(cacheDir);
+        int bakedTiles = runtimeCoverage?.BakedTiles.Count ?? CountBakedTiles(cacheDir);
 
         if (logger.IsEnabled(LogLevel.Information))
         {
@@ -1462,6 +1506,50 @@ public sealed class PPatherService : IDisposable
             queryNavmesh[continent] = nav;
             queryNavmeshIdentities[continent] = cacheIdentity;
             return nav;
+        }
+    }
+
+    /// <summary>
+    /// Explicit opt-in preparation of installed Forever coverage indexes.
+    /// Normal startup and bot activation leave unrelated continents untouched;
+    /// DNM contents are always verified on demand by the tile loader.
+    /// </summary>
+    public void WarmInstalledForeverNavmeshes(CancellationToken cancellationToken = default)
+    {
+        if (DataConfig.ClientEra(dataConfig.Exp) != "forever")
+            return;
+
+        foreach ((float mapId, string continent) in ContinentDB.IdToName
+                     .OrderBy(static pair => pair.Key))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string cacheDir = NavmeshCacheDir(continent);
+            if (!System.IO.Directory.Exists(cacheDir))
+                continue;
+
+            long started = GetTimestamp();
+            logger.LogInformation("Preloading installed navmesh cache for {Continent} (MapID {MapId}).",
+                continent, mapId);
+            try
+            {
+                _ = GetQueryNavmeshForMap(mapId);
+                logger.LogInformation(
+                    "Navmesh cache for {Continent} (MapID {MapId}) is ready in {ElapsedMs} ms.",
+                    continent, mapId, GetElapsedTime(started).TotalMilliseconds);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // A bad or incompatible cache should not prevent the server from
+                // starting. The normal query path will report the same failure
+                // if that continent is later selected.
+                logger.LogError(ex,
+                    "Unable to preload navmesh cache for {Continent} (MapID {MapId}).",
+                    continent, mapId);
+            }
         }
     }
 

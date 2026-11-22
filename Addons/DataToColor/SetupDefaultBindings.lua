@@ -513,6 +513,12 @@ local function SetupMacroButton()
   -- Set wildcard type for all button clicks
   btn:SetAttribute("*type*", "macro")
 
+  -- Configure this during utility setup even if BindPad initialization failed.
+  local interfaceVersion = select(4, GetBuildInfo())
+  if interfaceVersion and interfaceVersion >= 16000 then
+    btn:RegisterForClicks("AnyDown", "AnyUp")
+  end
+
   -- Set wildcard macrotext for each action
   for _, action in ipairs(UtilityActions) do
     btn:SetAttribute("*macrotext-" .. action.actionName, action.macrotext)

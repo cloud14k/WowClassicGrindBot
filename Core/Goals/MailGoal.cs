@@ -205,11 +205,12 @@ public sealed partial class MailGoal : GoapGoal, IGoapEventListener, IRouteProvi
         if (key.Path.Length > 0)
         {
             mailboxLocation = key.Path[^1];
-            navigation.SetWayPoints(key.Path.AsSpan());
+            if (tryFindClosestMailbox) navigation.SetWorldWayPoints(key.Path.AsSpan());
+            else navigation.SetWayPoints(key.Path.AsSpan());
         }
         else if (mailboxLocation != Vector3.Zero)
         {
-            navigation.SetWayPoints([mailboxLocation]);
+            navigation.SetWorldWayPoints([mailboxLocation]);
         }
     }
 

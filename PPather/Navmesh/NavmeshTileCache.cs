@@ -102,7 +102,7 @@ public sealed class NavmeshTileCache : IDisposable
     // Guarded by stateLock.
     private readonly HashSet<(int x, int z)> emptyTiles = [];
     // Tiles currently queued or baking - avoids duplicate work. Guarded by stateLock.
-    private readonly HashSet<(int x, int z)> inFlight = [];
+    private readonly Dictionary<(int x, int z), TaskCompletionSource> inFlight = [];
     // Dynamic legacy bakes which failed are terminal for this cache lifetime;
     // they must not be retried on every path request or mislabeled as empty.
     private readonly HashSet<(int x, int z)> failedTiles = [];
@@ -266,7 +266,10 @@ public sealed class NavmeshTileCache : IDisposable
         float length = MathF.Sqrt((delta.X * delta.X) + (delta.Y * delta.Y));
         float step = NavmeshSettings.TileWorldSize * CorridorSampleStepFactor;
 
-        for (float d = step; d < length; d += step)
+        // Even a short hop may need to go around a wall through neighboring
+        // tiles. Previously hops shorter than one sample step loaded only
+        // endpoint tiles, while the pathfinder assumed the full band was ready.
+        for (float d = MathF.Min(step, length * 0.5f); d < length; d += step)
         {
             float t = d / length;
             NavmeshCoords.GetTileIndex(
@@ -406,13 +409,17 @@ public sealed class NavmeshTileCache : IDisposable
             return;
         }
 
-        if (resident.ContainsKey((tx, tz)))
+        while (resident.TryGetValue((tx, tz), out long previousTouch))
         {
-            resident[(tx, tz)] = Interlocked.Increment(ref touchCounter);
-            return;
+            // Do not insert a phantom resident entry if LRU eviction removed
+            // the tile between the presence check and its touch update. A
+            // competing touch is harmless: retry it instead of loading a
+            // duplicate tile which is still resident.
+            if (resident.TryUpdate((tx, tz), Interlocked.Increment(ref touchCounter), previousTouch))
+                return;
         }
 
-        TaskCompletionSource? done = null;
+        TaskCompletionSource done;
 
         lock (stateLock)
         {
@@ -425,23 +432,27 @@ public sealed class NavmeshTileCache : IDisposable
                 return;
             }
 
-            if (!inFlight.Add((tx, tz)))
+            if (inFlight.TryGetValue((tx, tz), out TaskCompletionSource? existing))
             {
-                // Already queued or baking; nothing to await per-tile here -
-                // duplicate waiters are rare and the budget wait covers them.
+                // An endpoint query must join a prefetch/corridor load too.
+                // Returning without its completion races endpoint resolution
+                // against workers which have not published this tile yet.
+                waits?.Add(existing.Task);
                 return;
             }
 
-            if (waits != null)
-            {
-                done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                waits.Add(done.Task);
-            }
+            done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            inFlight.Add((tx, tz), done);
+            waits?.Add(done.Task);
         }
 
         TileRequest request = new(tx, tz, done);
         Channel<TileRequest> queue = urgentQueue ? urgent : background;
-        queue.Writer.TryWrite(request);
+        if (!queue.Writer.TryWrite(request))
+        {
+            lock (stateLock) inFlight.Remove((tx, tz));
+            done.TrySetCanceled();
+        }
     }
 
     private async Task WorkerLoop()

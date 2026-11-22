@@ -76,47 +76,49 @@ public sealed partial class CombatTracker : IDisposable
             Log($"Pets target {playerReader.TargetTarget}");
             if (playerReader.TargetTarget == UnitsTarget.PetHasATarget)
             {
-                Log($"{nameof(AcquiredTarget)}: Found target by pet");
                 input.PressTargetOfTarget();
                 wait.Update();
-
-                return true;
+                if (combatLog.IsCurrentCombatTarget(playerReader))
+                {
+                    Log($"{nameof(AcquiredTarget)}: Found target by pet");
+                    return true;
+                }
             }
         }
 
         input.PressNearestTarget();
         wait.Update();
 
-        if (bits.Target() &&
-            bits.Target_Combat() &&
-            (bits.TargetTarget_PlayerOrPet() ||
-            combatLog.DamageTaken.Contains(playerReader.TargetGuid)))
+        if (combatLog.IsCurrentCombatTarget(playerReader))
         {
             Log("Found new target");
 
             return true;
         }
 
+        if (!bits.Combat() || (bits.Target() && bits.Target_Dead()))
+            return false;
+
         input.PressClearTarget();
         wait.Update();
 
-        if (!wait.Till(maxTimeMs, PlayerOrPetHasTarget))
+        wait.Till(maxTimeMs, () => !bits.Combat() || combatLog.IsCurrentCombatTarget(playerReader) ||
+            (bits.Target() && bits.Target_Dead()));
+        if (combatLog.IsCurrentCombatTarget(playerReader))
         {
             Log($"{nameof(AcquiredTarget)}: Someone started attacking me!");
 
             return true;
         }
 
+        if (!bits.Combat() || (bits.Target() && bits.Target_Dead()))
+            return false;
+
         Log($"{nameof(AcquiredTarget)}: No target found after {maxTimeMs}ms");
         input.PressClearTarget();
         wait.Update();
 
         return false;
-    }
-
-    private bool PlayerOrPetHasTarget()
-    {
-        return bits.Target() || playerReader.PetTarget();
     }
 
     private void Log(string text)

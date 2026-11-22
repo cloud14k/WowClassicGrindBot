@@ -97,13 +97,16 @@ public sealed partial class Navigation : IDisposable
     private readonly ConcurrentQueue<PathRequest> pathRequests = new();
     private readonly ConcurrentQueue<PathResult> pathResults = new();
     private Exception? pathfinderFailure;
+    private long warnedPathRequestTime;
 
     private readonly CancellationToken token;
     private readonly Thread pathfinderThread;
     private readonly ManualResetEventSlim manualReset;
 
     private int failedAttempt;
+    private int? waypointMapId;
     private Vector3 lastFailedDestination;
+    private Vector3 lastFailedStart;
     private int waypointBatchCount;
     private int routeGeneration;
     private bool routeBlocked;
@@ -210,7 +213,14 @@ public sealed partial class Navigation : IDisposable
         if (Volatile.Read(ref pathfinderFailure) is Exception failure)
             throw new InvalidOperationException("Pathfinder worker failed.", failure);
         if (routeBlocked)
-            throw new InvalidOperationException($"Navigation blocked at an unreachable waypoint in '{RouteFile}'.");
+            throw new NavigationBlockedException($"Navigation blocked at an unreachable waypoint in '{RouteFile}'.");
+
+        if (wayPoints.Count > 0 && waypointMapId.HasValue && waypointMapId.Value != playerReader.MapId)
+        {
+            StopMovement();
+            Stop();
+            throw new InvalidOperationException($"Navigation route belongs to map {waypointMapId}, but the player is on map {playerReader.MapId}; set a new route after changing maps.");
+        }
 
         if (wayPoints.Count == 0 && routeToNextWaypoint.Count == 0)
         {
@@ -225,13 +235,17 @@ public sealed partial class Navigation : IDisposable
         }
 
         if (routeBlocked)
-            throw new InvalidOperationException($"Navigation blocked at an unreachable waypoint in '{RouteFile}'.");
+            throw new NavigationBlockedException($"Navigation blocked at an unreachable waypoint in '{RouteFile}'.");
         if (wayPoints.Count == 0 && routeToNextWaypoint.Count == 0)
             return;
 
         if (pathRequests.TryPeek(out PathRequest pending) &&
-            System.Diagnostics.Stopwatch.GetElapsedTime(pending.Time).TotalMilliseconds >= 30_000)
-            throw new TimeoutException("Pathfinder did not complete its request within 30 seconds.");
+            System.Diagnostics.Stopwatch.GetElapsedTime(pending.Time).TotalMilliseconds >= 30_000 &&
+            Interlocked.Exchange(ref warnedPathRequestTime, pending.Time) != pending.Time)
+        {
+            LogPathfinderSlow(logger, pending.MapId, pending.StartW, pending.EndW,
+                System.Diagnostics.Stopwatch.GetElapsedTime(pending.Time).TotalMilliseconds);
+        }
 
         if (token.IsCancellationRequested || pathRequests.Count > 0)
         {
@@ -372,6 +386,19 @@ public sealed partial class Navigation : IDisposable
 
         SplineCommand cmd = spline.Tick(in snap, ReachedDistance(OutDoorMinDistance));
 
+        if (cmd.Status == SplineStatus.OffPath)
+        {
+            // A rejected projection must not pop route points or publish their
+            // heights as the player's current floor before the fresh query.
+            LogSplineOffPath(logger, cmd.OffPathDistance);
+            input.StopForward(true);
+            spline.Clear();
+            ReleaseTurnKeys();
+            routeToNextWaypoint.Clear();
+            UpdateTotalRoute();
+            return;
+        }
+
         if (cmd.ConsumedPoints > 0)
         {
             // Pop-sync: the route stack tracks follower progress so TotalRoute,
@@ -420,14 +447,6 @@ public sealed partial class Navigation : IDisposable
                 LogSplineCompleted(logger, wayPoints.Count);
                 return;
             }
-            case SplineStatus.OffPath:
-            {
-                LogSplineOffPath(logger, cmd.OffPathDistance);
-                spline.Clear();
-                ReleaseTurnKeys();
-                routeToNextWaypoint.Clear();
-                return; // next tick: refill -> stopMoving -> fresh path request
-            }
         }
 
         // A deliberate stop-and-turn looks exactly like being stuck to the
@@ -442,19 +461,21 @@ public sealed partial class Navigation : IDisposable
             if (brakeSinceMs == 0)
             {
                 brakeSinceMs = nowMs;
-                LogSplineBrake(logger, true, cmd.OffPathDistance);
+                LogSplineBrake(logger, true, cmd.OffPathDistance, spline.HeadingErrorRadians * 180f / PI,
+                    spline.TickIntervalMs, spline.ResponseLatencyMs, cmd.Turn, snap.Moving);
             }
         }
         else
         {
             if (brakeSinceMs != 0)
-                LogSplineBrake(logger, false, cmd.OffPathDistance);
+                LogSplineBrake(logger, false, cmd.OffPathDistance, spline.HeadingErrorRadians * 180f / PI,
+                    spline.TickIntervalMs, spline.ResponseLatencyMs, cmd.Turn, snap.Moving);
             brakeSinceMs = 0;
         }
 
         bool pivotGrace = cmd.Braking && nowMs - brakeSinceMs < PivotGraceMs;
 
-        if (!pivotGrace && !stuckDetector.IsGettingCloser())
+        if (!pivotGrace && !stuckDetector.IsGettingCloser() && stuckDetector.CanAttemptRecovery)
         {
             if (stuckDetector.ActionDurationMs > StuckClearRouteMs)
             {
@@ -502,7 +523,9 @@ public sealed partial class Navigation : IDisposable
         }
 
         if (cmd.Forward)
-            input.StartForward(true);
+            // A held key persists in both backends. Re-sending it every frame
+            // needlessly waits for another HID report ACK before turning.
+            input.StartForward(false);
         else
             input.StopForward(true);
 
@@ -531,6 +554,7 @@ public sealed partial class Navigation : IDisposable
 
     private void ReleaseTurnKeys()
     {
+        brakeSinceMs = 0;
         if (input.IsKeyDown(turnLeftKey))
             input.SetKeyState(turnLeftKey, false, true);
 
@@ -548,9 +572,25 @@ public sealed partial class Navigation : IDisposable
         }
     }
 
-    public void Resume()
+    public void Resume(bool resetPathFailures = true)
     {
+        routeBlocked = false;
+        if (resetPathFailures)
+            failedAttempt = 0;
         ResetStuckParameters();
+
+        if (pather.PathsAreSmoothed)
+        {
+            // Combat/pause can move the player away from the previous mesh
+            // path. Requery from the live position, preserving authored anchors
+            // and their floors instead of projecting onto a straight chord.
+            routeGeneration++;
+            routeToNextWaypoint.Clear();
+            spline.Clear();
+            ReleaseTurnKeys();
+            UpdateTotalRoute();
+            return;
+        }
 
         if (!pather.PathsAreSmoothed && routeToNextWaypoint.Count > 0)
         {
@@ -571,6 +611,7 @@ public sealed partial class Navigation : IDisposable
     public void Stop()
     {
         active = false;
+        routeGeneration++;
 
         if (pather.PathsAreSmoothed)
             routeToNextWaypoint.Clear();
@@ -588,6 +629,7 @@ public sealed partial class Navigation : IDisposable
     public void Pause()
     {
         active = false;
+        routeGeneration++;
         ReleaseTurnKeys();
         input.StopForward(true);
         ResetStuckParameters();
@@ -612,6 +654,8 @@ public sealed partial class Navigation : IDisposable
         routeGeneration++;
         routeBlocked = false;
         wayPoints.Pop();
+        failedAttempt = 0;
+        lastFailedDestination = Vector3.Zero;
         routeToNextWaypoint.Clear();
         spline.Clear();
         ReleaseTurnKeys();
@@ -633,11 +677,44 @@ public sealed partial class Navigation : IDisposable
         return WorldMapAreaDB.ToMap_FlipXY(routeToNextWaypoint.Peek(), playerReader.WorldMapArea);
     }
 
+    /// <summary>Compatibility entry point for untyped configured paths. Detects the whole batch once.</summary>
     public void SetWayPoints(Span<Vector3> points)
     {
+        bool worldCoordinates = false;
+        foreach (Vector3 point in points)
+            worldCoordinates |= point.X is < 0 or > 100 || point.Y is < 0 or > 100;
+        SetWayPointsCore(points, worldCoordinates);
+    }
+
+    public void SetWorldWayPoints(Span<Vector3> points) => SetWayPointsCore(points, true);
+
+    public void SetMapWayPoints(Span<Vector3> points) => SetWayPointsCore(points, false);
+
+    private void SetWayPointsCore(Span<Vector3> points, bool worldCoordinates)
+    {
+        if (logger.IsEnabled(LogLevel.Debug) && points.Length > 0)
+        {
+            int nonZeroHeightCount = 0;
+            float minZ = float.MaxValue;
+            float maxZ = float.MinValue;
+            for (int i = 0; i < points.Length; i++)
+            {
+                float z = points[i].Z;
+                minZ = MathF.Min(minZ, z);
+                maxZ = MathF.Max(maxZ, z);
+                if (z != 0f)
+                    nonZeroHeightCount++;
+            }
+
+            logger.LogDebug(
+                "Navigation received {WaypointCount} waypoints before world conversion; explicit heights={ExplicitHeightCount}, z-range=({MinZ},{MaxZ}), first={First}, last={Last}.",
+                points.Length, nonZeroHeightCount, minZ, maxZ, points[0], points[^1]);
+        }
+
         routeGeneration++;
         routeBlocked = false;
         waypointBatchCount = points.Length;
+        waypointMapId = points.Length > 0 ? playerReader.MapId : null;
         failedAttempt = 0;
         lastFailedDestination = Vector3.Zero;
         lastWorldDistance = float.MaxValue;
@@ -652,7 +729,7 @@ public sealed partial class Navigation : IDisposable
         for (int i = points.Length - 1; i >= 0; i--)
         {
             Vector3 point = points[i];
-            if (IsMapPoint(point))
+            if (!worldCoordinates)
             {
                 point = WorldMapAreaDB.ToWorld_FlipXY(point, wma);
             }
@@ -680,12 +757,6 @@ public sealed partial class Navigation : IDisposable
 
         UpdateTotalRoute();
 
-        static bool IsMapPoint(Vector3 p)
-        {
-            return
-                p.X is >= 0 and <= 100 &&
-                p.Y is >= 0 and <= 100;
-        }
     }
 
     public void ResetStuckParameters()
@@ -707,7 +778,9 @@ public sealed partial class Navigation : IDisposable
             logger.LogInformation("Navigate: RouteFile={RouteFile} WaypointIndex={WaypointIndex} Target={Target}",
                 RouteFile, waypointBatchCount - wayPoints.Count, targetW);
 
-        if (distance > MaxDistance || distance > AvgDistance * 2)
+        // Mesh queries encode walls, disconnected floors and missing tiles.
+        // A short recorded hop is not evidence that its straight line is safe.
+        if (pather.PathsAreSmoothed || distance > MaxDistance || distance > AvgDistance * 2)
         {
             if (debug)
                 LogDebug($"Distance: {distance} vs Avg:({AvgDistance * 2},{AvgDistance}) - TAVG: {DIFF_THRESHOLD * AvgDistance} ");
@@ -751,27 +824,29 @@ public sealed partial class Navigation : IDisposable
             return;
         }
 
-        // TODO: fix this later
-        // Consider trivial proximity as a successful "no path needed"
+        // Preserve the legacy spot-grid shortcut only. A mesh's empty result
+        // is an explicit failure, even when the destination is close by.
         const float TrivialDistanceThreshold = MinDistanceMount; // adjust as per your units
 
         float distance = (result.EndW - result.StartW).Length(); // assuming it's a Vector3 or similar
-        bool isTriviallyClose = result.Path.Length == 0 && distance < TrivialDistanceThreshold;
+        bool isTriviallyClose = !pather.PathsAreSmoothed && result.Path.Length == 0 && distance < TrivialDistanceThreshold;
 
         LogPathfinderTrivial(logger, isTriviallyClose, result.ElapsedMs, result.StartW, result.EndW);
 
         if (result.Path.Length == 0 && !isTriviallyClose)
         {
-            if (lastFailedDestination != result.EndW)
+            if (failedAttempt == 0 || lastFailedDestination != result.EndW ||
+                lastFailedStart.WorldDistanceXYTo(result.StartW) > OutDoorMinDistance)
             {
+                failedAttempt = 0;
                 lastFailedDestination = result.EndW;
+                lastFailedStart = result.StartW;
                 LogPathfinderFailed(logger, result.StartW, result.EndW, result.ElapsedMs);
             }
 
             failedAttempt++;
 
-            if (failedAttempt >= 3 && result.EndW.Z == 0 &&
-                pather is LocalPathingApi && pather.PathsAreSmoothed)
+            if (failedAttempt >= 3 && pather.PathsAreSmoothed)
             {
                 routeBlocked = true;
                 stopMoving.Stop();
@@ -861,7 +936,7 @@ public sealed partial class Navigation : IDisposable
             {
                 try
                 {
-                    Vector3[] path = pather.FindWorldRoute(pathRequest.MapId, pathRequest.StartIndoors, pathRequest.StartW, pathRequest.EndW);
+                    Vector3[] path = pather.FindPlayerRoute(pathRequest.MapId, pathRequest.StartIndoors, pathRequest.StartW, pathRequest.EndW);
                     if (active)
                     {
                         pathResults.Enqueue(new PathResult(pathRequest, path, pathRequest.Callback));
@@ -1037,6 +1112,12 @@ public sealed partial class Navigation : IDisposable
     static partial void LogPathfinderTrivial(ILogger logger, bool isTriviallyClose, double elapsedMs, Vector3 startW, Vector3 endW);
 
     [LoggerMessage(
+        EventId = 0056,
+        Level = LogLevel.Warning,
+        Message = "Pathfinder request is still running after {elapsedMs:F0}ms on map {mapId}: {startW} -> {endW}; navigation will resume when it completes.")]
+    static partial void LogPathfinderSlow(ILogger logger, int mapId, Vector3 startW, Vector3 endW, double elapsedMs);
+
+    [LoggerMessage(
         EventId = 0047,
         Level = LogLevel.Debug,
         Message = "Thread stopped!")]
@@ -1119,8 +1200,8 @@ public sealed partial class Navigation : IDisposable
     [LoggerMessage(
         EventId = 0053,
         Level = LogLevel.Debug,
-        Message = "Spline brake={braking} (offPath {offPath:0.0}yd)")]
-    static partial void LogSplineBrake(ILogger logger, bool braking, float offPath);
+        Message = "Spline brake={braking} (offPath {offPath:0.0}yd, heading error {headingError:0.0}deg, tick {tickMs:0}ms, response {responseMs:0}ms, turn {turn}, moving {moving})")]
+    static partial void LogSplineBrake(ILogger logger, bool braking, float offPath, float headingError, float tickMs, float responseMs, TurnState turn, bool moving);
 
     [LoggerMessage(
         EventId = 0054,

@@ -19,7 +19,7 @@
             <option value="Windows">普通键鼠</option>
             <option value="Hid">ESP32 HID</option>
         </select>
-        <div class="small mb-2">当前实际输入：@(wowInput.IsHidBackend ? $"ESP32 HID（{BotHidPort}）" : "普通键鼠")</div>
+        <div class="small mb-2">当前选择：@CurrentInputLabel</div>
         @if (InputSelectionPending)
         {
             <div class="text-warning small mb-2">选择尚未保存，bot 仍使用上方显示的实际输入。请点击“保存”使选择生效。</div>
@@ -43,10 +43,10 @@
                 <span class="badge @(BotHidConnected ? "bg-success" : "bg-secondary") fs-6">
                     Bot COM：@(BotHidConnected ? $"OPEN ({BotHidPort})" : "CLOSED")
                 </span>
-                <button class="btn btn-outline-primary" @onclick="TestHidAsync" disabled="@(hidTestRunning || !BotHidConnected)">@(hidTestRunning ? "测试中..." : "测试 Bot HID")</button>
+                <button class="btn btn-outline-primary" @onclick="TestHidAsync" disabled="@(hidTestRunning || !wowInput.IsHidBackend)">@(hidTestRunning ? "测试中..." : "测试 Bot HID")</button>
             </div>
             <div class="@(BotHidConnected ? "text-success" : "text-muted") small mt-1">
-                这里显示的是 bot 实际使用的 CDC 状态；设置页不会另外打开或关闭 COM。
+                设备未连接时前端仍可使用；点击“测试 Bot HID”会尝试连接所选 CDC 串口。
             </div>
             @if (hidTestMessage is not null)
             {
@@ -177,6 +177,9 @@
 
     private bool BotHidConnected => wowInput.IsHidBackend && wowInput.IsHidConnected;
     private string BotHidPort => wowInput.HidPort ?? hidPort;
+    private string CurrentInputLabel => wowInput.IsHidBackend
+        ? $"ESP32 HID（{BotHidPort}，{(BotHidConnected ? "已连接" : "未连接")}）"
+        : "普通键鼠";
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
@@ -291,10 +294,10 @@
 
     private async Task TestHidAsync()
     {
-        if (!BotHidConnected)
+        if (!wowInput.IsHidBackend)
         {
             hidTestSucceeded = false;
-            hidTestMessage = "Bot 当前没有打开 ESP32 HID 串口，请先保存 HID 后端配置。";
+            hidTestMessage = "请先选择并保存 ESP32 HID 后端。";
             return;
         }
 

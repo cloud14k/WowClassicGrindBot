@@ -21,7 +21,9 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
 {
     public override float Cost => 4.6f;
 
+    private const int TARGET_ACQUISITION_TIMEOUT_MS = 20000;
     private const int MAX_TIME_TO_REACH_MELEE = 10000;
+    private const int MAX_LOOT_ATTEMPTS = 3;
 
     private readonly ILogger<LootGoal> logger;
     private readonly ConfigurableInput input;
@@ -40,8 +42,15 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
     private readonly TrainingRecorder trainingRecorder;
 
     private readonly CancellationToken token;
+    private CancellationToken lootToken;
 
     private readonly List<CorpseEvent> corpseLocations = [];
+    private readonly Dictionary<int, int> failedAttempts = [];
+    private CorpseEvent? activeCorpse;
+    private int activeCorpseGuid;
+    private bool interactionStarted;
+    private bool retryPending;
+    private long retryAfter;
 
     private bool canGather;
     private int targetId;
@@ -91,49 +100,118 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
 
     public override void OnEnter()
     {
+        AttemptLoot();
+    }
+
+    public override void Update()
+    {
+        if (!retryPending) return;
+        wait.Update();
+        if (Environment.TickCount64 >= retryAfter)
+            AttemptLoot();
+    }
+
+    private void AttemptLoot()
+    {
         // A LootGoal instance can be reused across plans. Do not carry the previous
         // corpse's gatherability into this loot transaction.
         canGather = false;
         targetId = 0;
+        activeCorpse = GetClosestCorpse();
+        activeCorpseGuid = activeCorpse?.PackedGuid ?? 0;
+        interactionStarted = false;
+        retryPending = false;
 
         trainingRecorder.RecordEvent("LootStart");
-        stopMoving.StopForward();
-
-        float e = wait.UntilCount(Loot.RESET_UPDATE_COUNT, LootReset);
-        lootStateReset = e >= 0;
-        if (e < 0)
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TARGET_ACQUISITION_TIMEOUT_MS);
+        lootToken = deadline.Token;
+        bool timedOut = false;
+        bool success = false;
+        try
         {
-            LogWarnWindowStillOpen(logger, playerReader.LootWindowCount.Value, e);
-            wait.Fixed(Loot.LOOT_PER_ITEM_TIME_MS);
+            using var deadlineScope = Wait.WithDeadline(lootToken);
+            stopMoving.StopForward();
+
+            float e = wait.UntilCount(Loot.RESET_UPDATE_COUNT, LootReset);
+            lootStateReset = e >= 0;
+            if (e < 0)
+            {
+                LogWarnWindowStillOpen(logger, playerReader.LootWindowCount.Value, e);
+                wait.Fixed(Loot.LOOT_PER_ITEM_TIME_MS);
+            }
+
+            if (combatLog.DamageTakenCount() == 0)
+            {
+                WaitForLosingTarget();
+            }
+
+            CheckInventoryFull();
+
+            // Baseline before the interact press, not after: the corpse can be
+            // emptied by the first press inside LootKeyboard, long before
+            // HandleSuccessfulLoot starts watching. Money covers the coin-only
+            // corpses that leave the bags untouched.
+            bagHashBeforeLoot = bagReader.HashNewOrStackGain;
+            moneyBeforeLoot = playerReader.Money.Value;
+
+            if (TryLoot())
+            {
+                // Approaching a corpse must not consume its autoloot budget.
+                // Give the observed transaction a fresh, per-item deadline.
+                deadline.CancelAfter(LootCompletionTimeoutMs() + 1000);
+                success = HandleSuccessfulLoot();
+            }
+            else
+            {
+                HandleFailedLoot();
+            }
         }
-
-        if (combatLog.DamageTakenCount() == 0)
+        catch (OperationCanceledException ex) when (ex.CancellationToken == lootToken && !token.IsCancellationRequested)
         {
-            WaitForLosingTarget();
+            timedOut = true;
+            logger.LogWarning("Loot phase timed out for corpse {Guid}; retaining it for retry.", activeCorpseGuid);
+            trainingRecorder.RecordEvent("LootFailed", "Timeout");
         }
-
-        CheckInventoryFull();
-
-        // Baseline before the interact press, not after: the corpse can be
-        // emptied by the first press inside LootKeyboard, long before
-        // HandleSuccessfulLoot starts watching. Money covers the coin-only
-        // corpses that leave the bags untouched.
-        bagHashBeforeLoot = bagReader.HashNewOrStackGain;
-        moneyBeforeLoot = playerReader.Money.Value;
-
-        if (TryLoot())
+        finally
         {
-            HandleSuccessfulLoot();
+            npcNameTargeting.ChangeNpcType(NpcNames.None);
+            stopMoving.Stop();
+        }
+        FinishAttempt(success);
+        trainingRecorder.RecordEvent("LootEnd");
+
+        if (timedOut || deadline.IsCancellationRequested)
+        {
+            if (bits.LootFrameShown()) input.PressESC();
+            if (bits.Target() && bits.Target_Dead()) input.PressClearTarget();
         }
         else
         {
-            HandleFailedLoot();
+            // Commit the transaction before a pause can interrupt the UI wait
+            // for clearing a target; an already looted corpse must not requeue.
+            ClearTargetIfNeeded();
+        }
+    }
+
+    private void FinishAttempt(bool success)
+    {
+        if (success)
+        {
+            CleanUpAfterLooting();
+            return;
         }
 
-        CleanUpAfterLooting();
-        trainingRecorder.RecordEvent("LootEnd");
-
-        ClearTargetIfNeeded();
+        int attempts = failedAttempts.GetValueOrDefault(activeCorpseGuid) + 1;
+        failedAttempts[activeCorpseGuid] = attempts;
+        if (attempts >= MAX_LOOT_ATTEMPTS)
+        {
+            logger.LogWarning("Abandoning corpse {Guid} after {Attempts} failed loot attempts.", activeCorpseGuid, attempts);
+            CleanUpAfterLooting();
+            return;
+        }
+        retryPending = true;
+        retryAfter = Environment.TickCount64 + Loot.LOOTFRAME_AUTOLOOT_DELAY_MS;
     }
 
     private void WaitForLosingTarget()
@@ -183,27 +261,26 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
         return !input.KeyboardOnly && LootMouse();
     }
 
-    private void HandleSuccessfulLoot()
-    {
-        int maxTimeLootWindowOpenMs =
-            Math.Max(playerReader.DoubleNetworkLatency, Loot.LOOTFRAME_OPEN_TIME_MS);
+    private int LootCompletionTimeoutMs() =>
+        Math.Max(playerReader.LootWindowCount.Value, 1) *
+        (playerReader.DoubleNetworkLatency + Loot.LOOT_PER_ITEM_TIME_MS);
 
-        float windowOpenElapsedMs = wait.Until(maxTimeLootWindowOpenMs,
-            LootWindowOpen,
-            TryPressSafeApproachOnCooldown);
+    private bool HandleSuccessfulLoot()
+    {
+        // TryLoot already observed the transaction. Its READY/CLOSED pulse may
+        // have disappeared by now, so waiting for it a second time can fail.
+        float windowOpenElapsedMs = 0;
 
         int availableItems = playerReader.LootWindowCount.Value;
-        state.RecentlyLooted.Add(playerReader.TargetGuid);
-
-        int maxTimeLootWindowClosedMs =
-            Math.Max(playerReader.LootWindowCount.Value, 1) *
-            (playerReader.DoubleNetworkLatency + Loot.LOOT_PER_ITEM_TIME_MS);
+        int maxTimeLootWindowClosedMs = LootCompletionTimeoutMs();
 
         float windowClosedElapsedMs = wait.Until(maxTimeLootWindowClosedMs, LootWindowClosed);
 
         bool success = windowOpenElapsedMs >= 0 && windowClosedElapsedMs >= 0;
         if (success)
         {
+            if (activeCorpseGuid > 0)
+                state.RecentlyLooted.Add(activeCorpseGuid);
             trainingRecorder.RecordEvent("LootSuccess");
             LogLootSuccess(logger, availableItems, windowOpenElapsedMs, windowClosedElapsedMs);
             // Keyboard looting can succeed before LootMouse reaches its corpse-target
@@ -228,6 +305,7 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
             input.PressESC();
             wait.Update();
         }
+        return success;
     }
 
     private void GatherCorpseIfNeeded()
@@ -235,12 +313,11 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
         if (!canGather)
             return;
 
-        state.GatherableCorpseCount++;
-
-        CorpseEvent? ce = GetClosestCorpse();
+        CorpseEvent? ce = activeCorpse;
         if (ce == null)
             return;
 
+        state.GatherableCorpseCount++;
         SendGoapEvent(new SkinCorpseEvent(ce.MapLoc, ce.Radius, targetId));
     }
 
@@ -253,13 +330,13 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
 
     private void CleanUpAfterLooting()
     {
-        SendGoapEvent(new RemoveClosestPoi(CorpseEvent.NAME));
+        retryPending = false;
+        if (activeCorpse != null)
+            SendGoapEvent(new RemovePoi(CorpseEvent.NAME, activeCorpse.MapLoc));
         state.LootableCorpseCount = Math.Max(0, state.LootableCorpseCount - 1);
-
-        if (corpseLocations.Count > 0)
-        {
-            corpseLocations.Remove(GetClosestCorpse()!);
-        }
+        if (activeCorpse != null)
+            corpseLocations.Remove(activeCorpse);
+        failedAttempts.Remove(activeCorpseGuid);
     }
 
     private void ClearTargetIfNeeded()
@@ -286,7 +363,8 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
     {
         if (e is CorpseEvent corpseEvent)
         {
-            corpseLocations.Add(corpseEvent);
+            if (!corpseLocations.Exists(c => c.PackedGuid == corpseEvent.PackedGuid))
+                corpseLocations.Add(corpseEvent);
         }
     }
 
@@ -295,10 +373,10 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
         npcNameTargeting.ChangeNpcType(NpcNames.Corpse);
 
         wait.Fixed(playerReader.NetworkLatency);
-        npcNameTargeting.WaitForUpdate();
+        npcNameTargeting.WaitForUpdate(lootToken);
 
         ReadOnlySpan<CursorType> types = [CursorType.Loot, CursorType.Vendor];
-        if (!npcNameTargeting.FindBy(types, token))
+        if (!npcNameTargeting.FindBy(types, lootToken, rightClick: true, canInteract: BindMouseOverCorpse))
         {
             logger.LogWarning("Loot corpse scan found no lootable nameplate. TrackedCorpses={Count}",
                 corpseLocations.Count);
@@ -322,6 +400,7 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
 
         npcNameTargeting.ChangeNpcType(NpcNames.None);
 
+        if (!IsActiveTarget()) return false;
         CheckForCanGather();
 
         bool reachedCorpse = (bits.Target() && playerReader.MinRangeZero()) || MoveToTargetAndReached();
@@ -392,7 +471,7 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
             return;
         }
 
-        int currentTargetId = playerReader.TargetId;
+        int currentTargetId = IsActiveTarget() ? playerReader.TargetId : 0;
         if (currentTargetId > 0)
         {
             targetId = currentTargetId;
@@ -496,7 +575,7 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
             Vector3 playerMap = playerReader.MapPos;
             CorpseEvent e = GetClosestCorpse()!;
             float heading = DirectionCalculator.CalculateMapHeading(playerMap, e.MapLoc);
-            playerDirection.SetDirection(heading);
+            playerDirection.SetDirection(heading, lootToken);
             wait.Fixed(playerReader.DoubleNetworkLatency);
             wait.Update();
 
@@ -523,59 +602,28 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
         if (e != null)
         {
             float targetDirection = DirectionCalculator.CalculateMapHeading(playerReader.MapPos, e.MapLoc);
-            playerDirection.SetDirection(targetDirection);
+            playerDirection.SetDirection(targetDirection, lootToken);
 
             wait.Fixed(playerReader.DoubleNetworkLatency);
             wait.Update();
         }
 
-        if (bits.SoftInteract_Enabled() &&
-            (!bits.SoftInteract() || EligibleCorpseSoftTargetExists()))
+        if (bits.SoftInteract_Enabled() && EligibleCorpseSoftTargetExists() &&
+            BindCorpse(playerReader.SoftInteract_Guid))
         {
+            targetId = playerReader.SoftInteract_Id;
+            interactionStarted = true;
             input.PressInteract();
             wait.Update();
-
-            if (state.RecentlyLooted.Contains(playerReader.TargetGuid))
-            {
-                logger.LogError("Keyboard target already looted 1");
-                input.PressClearTarget();
-                wait.Update();
-            }
+            if (LootWindowOpen()) return true;
         }
 
-        if (!SelectCorpseTargetWithRetries())
+        if (!SelectCorpseTarget())
         {
-            LogWarning("Keyboard No target found after TargetLastTarget retries!");
             return false;
         }
 
-        if (bits.Target())
-        {
-            int targetGuid = playerReader.TargetGuid;
-            Log($"Loot target selected {targetGuid}!");
-            if (state.RecentlyLooted.Contains(targetGuid))
-            {
-                input.PressClearTarget();
-                wait.Update();
-
-                LogWarning($"Keyboard target already looted! {targetGuid}");
-            }
-            else
-            {
-                Log($"Loot target found {targetGuid}!");
-            }
-        }
-
-        if (!bits.Target_Dead())
-        {
-            LogWarning("Keyboard Don't attack alive target!");
-
-            input.PressClearTarget();
-            wait.Update();
-
-            return false;
-        }
-
+        interactionStarted = true;
         CheckForCanGather();
 
         bool reachedCorpse = (bits.Target() && playerReader.MinRangeZero()) || MoveToTargetAndReached();
@@ -587,7 +635,8 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
         // has selected this corpse, so it is not enough to prove this corpse was
         // actually opened.
         bool targetInteractAllowed = !bits.SoftInteract_Enabled() ||
-            !bits.SoftInteract() || EligibleCorpseSoftTargetExists();
+            !bits.SoftInteract() || (EligibleCorpseSoftTargetExists() &&
+                playerReader.SoftInteract_Guid == activeCorpseGuid);
         if (targetInteractAllowed && !LootWindowOpen())
         {
             input.PressInteract();
@@ -597,52 +646,47 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
         return true;
     }
 
-    private bool SelectCorpseTargetWithRetries()
+    private bool IsActiveTarget() => bits.Target() && bits.Target_Dead() &&
+        !bits.Target_Tagged() && playerReader.TargetGuid == activeCorpseGuid;
+
+    private bool BindCorpse(int guid)
     {
-        const int maxAttempts = 3;
-        const int targetWaitMs = 500;
-        int expectedGuid = GetClosestCorpse()?.PackedGuid ?? 0;
-
-        bool IsExpectedCorpseTarget() => bits.Target() && bits.Target_Dead() &&
-            !state.RecentlyLooted.Contains(playerReader.TargetGuid) &&
-            (expectedGuid == 0 || playerReader.TargetGuid == expectedGuid);
-
-        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        if (guid <= 0 || state.RecentlyLooted.Contains(guid)) return false;
+        if (interactionStarted && guid != activeCorpseGuid) return false;
+        CorpseEvent? corpse = corpseLocations.Find(c => c.PackedGuid == guid);
+        if (corpse == null && corpseLocations.Count > 0) return false;
+        if (activeCorpseGuid != guid)
         {
-            if (IsExpectedCorpseTarget())
-            {
-                logger.LogInformation(
-                    "Expected corpse {TargetGuid} is already selected; skipping TargetLastTarget.",
-                    playerReader.TargetGuid);
-                return true;
-            }
-
-            int previousGuid = bits.Target() ? playerReader.TargetGuid : 0;
-            if (state.RecentlyLooted.Contains(previousGuid))
-                logger.LogWarning("TargetLastTarget is currently on an already looted corpse {TargetGuid}.",
-                    previousGuid);
-
-            // TargetLastTarget toggles between recent targets. Keep the current
-            // target while retrying so each G can advance to the previous one;
-            // clearing first can erase the toggle state and repeat the same miss.
-            input.PressLastTarget();
-            wait.Until(targetWaitMs, () => bits.Target() &&
-                playerReader.TargetGuid != previousGuid);
-            if (IsExpectedCorpseTarget())
-            {
-                logger.LogInformation(
-                    "TargetLastTarget selected corpse {TargetGuid} on attempt {Attempt}/{MaxAttempts}.",
-                    playerReader.TargetGuid, attempt, maxAttempts);
-                return true;
-            }
-
-            logger.LogWarning(
-                "TargetLastTarget attempt {Attempt}/{MaxAttempts} did not select expected corpse. HasTarget={HasTarget} TargetGuid={TargetGuid} Dead={Dead} ExpectedGuid={ExpectedGuid}",
-                attempt, maxAttempts, bits.Target(), playerReader.TargetGuid,
-                bits.Target() && bits.Target_Dead(), expectedGuid);
+            canGather = false;
+            targetId = 0;
         }
+        activeCorpse = corpse;
+        activeCorpseGuid = guid;
+        return true;
+    }
 
-        return false;
+    private bool BindMouseOverCorpse()
+    {
+        if (!bits.MouseOver_Dead() || bits.MouseOver_Tagged() ||
+            !BindCorpse(playerReader.MouseOverGuid)) return false;
+        targetId = playerReader.MouseOverId;
+        interactionStarted = true;
+        return true;
+    }
+
+    private bool SelectCorpseTarget()
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (bits.Target() && bits.Target_Dead() && !bits.Target_Tagged() &&
+                BindCorpse(playerReader.TargetGuid)) return true;
+            // Keep the selected unit while toggling LastTarget so a failed
+            // selection can advance to the other recent target.
+            input.PressLastTarget();
+            wait.Until(500, () => bits.Target() && bits.Target_Dead() &&
+                !bits.Target_Tagged() && BindCorpse(playerReader.TargetGuid));
+        }
+        return IsActiveTarget();
     }
 
     private bool EligibleCorpseSoftTargetExists() =>
@@ -675,14 +719,15 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
             LogReachedCorpse(logger, target, moving, minRangeZero, elapsedMs);
         }
 
-        return bits.Target() && playerReader.MinRangeZero();
+        return IsActiveTarget() && playerReader.MinRangeZero();
     }
 
     private bool NotMovingOrLootAvailable() => !bits.Target() || bits.NotMoving() || playerReader.LootWindowCount.Value > 0;
 
     private void TryPressSafeApproachOnCooldownIfNeeded()
     {
-        if (bits.Target() && (!bits.SoftInteract() || EligibleCorpseSoftTargetExists()))
+        if (IsActiveTarget() && (!bits.SoftInteract() || (EligibleCorpseSoftTargetExists() &&
+            playerReader.SoftInteract_Guid == activeCorpseGuid)))
         {
             if (!bits.Moving() && !playerReader.IsInMeleeRange())
             {
@@ -696,7 +741,7 @@ public sealed partial class LootGoal : GoapGoal, IGoapEventListener
 
     private void TryPressSafeApproachOnCooldown()
     {
-        if (bits.Target() && input.PressedApproachOnCooldown())
+        if (IsActiveTarget() && input.PressedApproachOnCooldown())
         {
             wait.Update();
         }

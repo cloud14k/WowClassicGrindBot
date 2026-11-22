@@ -29,18 +29,19 @@ public static class FrameConfig
     {
         try
         {
-            var config = Load();
-
-            bool sameVersion = config.Version == FrameConfigMeta.Version;
-            bool sameAddonVersion = config.AddonVersion == addonVersion;
-            bool sameRect = config.Rect.Width == rect.Width && config.Rect.Height == rect.Height;
-            return sameAddonVersion && sameVersion && sameRect && config.Frames.Length > 1;
+            return IsValid(Load(), rect, addonVersion);
         }
         catch
         {
             return false;
         }
     }
+
+    public static bool IsValid(DataFrameConfig config, Rectangle rect, Version addonVersion)
+        => rect.Width > 0 && rect.Height > 0 &&
+           config.Version == FrameConfigMeta.Version && config.AddonVersion == addonVersion &&
+           config.Rect.Width == rect.Width && config.Rect.Height == rect.Height &&
+           config.Frames is { Length: > 1 };
 
     public static DataFrameConfig Load()
     {
@@ -155,21 +156,27 @@ public static class FrameConfig
     private static bool TryFindIndexPoint(
         Image<Bgra32> bmp, int index, int startX, int targetY, out int x, out int y)
     {
-        int minY = Math.Max(0, targetY - 32);
-        int maxY = Math.Min(bmp.Height, targetY + 33);
-        byte blue = (byte)index;
-
-        for (int xi = Math.Max(0, startX); xi < bmp.Width; xi++)
+        // The addon emits a single horizontal row (GetDataFrameMeta rejects
+        // any other row count). Searching a tall band lets unrelated UI pixels
+        // with the same dark-blue setup color win before the real data cell.
+        // Every addon cell shares this row, including under UI scaling.
+        if ((uint)targetY >= (uint)bmp.Height)
         {
-            for (int yi = minY; yi < maxY; yi++)
+            x = y = -1;
+            return false;
+        }
+
+        byte blue = (byte)index;
+        ReadOnlySpan<Bgra32> row = bmp.DangerousGetPixelRowMemory(targetY).Span;
+
+        for (int xi = Math.Max(0, startX); xi < Math.Min(row.Length, bmp.Width); xi++)
+        {
+            Bgra32 pixel = row[xi];
+            if (pixel.R == 0 && pixel.G == 0 && pixel.B == blue)
             {
-                Bgra32 pixel = bmp[xi, yi];
-                if (pixel.R == 0 && pixel.G == 0 && pixel.B == blue)
-                {
-                    x = xi;
-                    y = yi;
-                    return true;
-                }
+                x = xi;
+                y = targetY;
+                return true;
             }
         }
 

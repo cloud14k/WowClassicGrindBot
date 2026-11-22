@@ -314,7 +314,8 @@ public sealed partial class RequirementFactory
         };
 
         expressionParser = new ExpressionParser(
-            intVariables, this.boolVariables, this.requirementMap, logger);
+            intVariables, this.boolVariables, this.requirementMap, logger,
+            new HashSet<string> { "PetHealth%", ManaP, "Mana", "Energy", "Rage", "RunicPower", "Focus" });
 
         BindPathSettingsIntVariables(classConfig.Paths);
 
@@ -391,7 +392,7 @@ public sealed partial class RequirementFactory
             AddMinPower(list, item, costReader, buffs);
             AddGameCooldown(list, item, playerReader, intVariables);
 
-            if (item.WhenUsable)
+            if (item.WhenUsable && item.UseActionBarReadings)
             {
                 list.Add(
                     CreateActionUsable(item, playerReader,

@@ -35,6 +35,18 @@ public enum Mode
 public sealed partial class ClassConfiguration
 {
     public string FileName { get; set; } = string.Empty;
+    public string ClassName { get; set; } = string.Empty;
+
+    public void ValidatePlayerClass(UnitClass playerClass)
+    {
+        if (playerClass != UnitClass.None &&
+            Enum.TryParse(ClassName, ignoreCase: true, out UnitClass profileClass) &&
+            profileClass != UnitClass.None && Enum.IsDefined(profileClass) && profileClass != playerClass)
+        {
+            throw new InvalidOperationException(
+                $"当前角色职业是 {playerClass}，配置 {FileName} 适用于 {profileClass}。");
+        }
+    }
 
     public bool Log { get; set; } = true;
     public bool LogBagChanges { get; set; } = true;

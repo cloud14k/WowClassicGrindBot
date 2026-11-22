@@ -188,6 +188,22 @@ function routeMapUpdate(data) {
             radius: 5, color: '#ff3333', weight: 2, fillColor: '#ff3333', fillOpacity: 0.85
         }).addTo(routeMiniLayers);
     }
+    for (const poi of data.pois ?? []) {
+        const position = toLatLng(poi.position);
+        const color = poi.name === 'Corpse' ? '#f2b544' : poi.color;
+        if (poi.radius > 0) {
+            const edge = toLatLng([poi.position[0] + poi.radius, poi.position[1]]);
+            L.circle(position, {
+                radius: routeMiniMap.options.crs.distance(position, edge),
+                color, weight: 1, opacity: 0.5, fillOpacity: 0.08
+            }).addTo(routeMiniLayers);
+        }
+        const label = document.createElement('span');
+        label.textContent = poi.name;
+        L.circleMarker(position, {
+            radius: 5, color, weight: 2, fillColor: color, fillOpacity: 0.9
+        }).bindTooltip(label).addTo(routeMiniLayers);
+    }
     if (data.target) {
         L.circleMarker(toLatLng(data.target), {
             radius: 5, color: data.targetColor, weight: 2, fillColor: data.targetColor, fillOpacity: 0.9

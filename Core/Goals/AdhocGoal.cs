@@ -2,6 +2,8 @@
 
 using Microsoft.Extensions.Logging;
 
+using System.Diagnostics;
+
 namespace Core.Goals;
 
 public sealed class AdhocGoal : GoapGoal
@@ -22,6 +24,9 @@ public sealed class AdhocGoal : GoapGoal
     private readonly CombatLog combatLog;
 
     private readonly bool? combatMatters;
+    private const int FailedCastRetryDelayMs = 3000;
+    private long lastFailedCast;
+    private bool confirmedMonkeyWhileAuraRestricted;
 
     public AdhocGoal(KeyAction key, ILogger logger,
         ConfigurableInput input, Wait wait,
@@ -50,7 +55,15 @@ public sealed class AdhocGoal : GoapGoal
         Keys = [key];
     }
 
-    public override bool CanRun() => key.CanRun();
+    public override bool CanRun()
+    {
+        if (bits.Dead() || !playerReader.AuraDataRestricted)
+            confirmedMonkeyWhileAuraRestricted = false;
+
+        return !confirmedMonkeyWhileAuraRestricted &&
+            (lastFailedCast == 0 || Stopwatch.GetElapsedTime(lastFailedCast).TotalMilliseconds >= FailedCastRetryDelayMs) &&
+            key.CanRun();
+    }
 
     public override void OnEnter()
     {
@@ -67,8 +80,14 @@ public sealed class AdhocGoal : GoapGoal
         if (!CanRun() || castingHandler.SpellInQueue())
             return;
 
-        if (key.Charge >= 1 && key.CanRun())
-            castingHandler.CastIfReady(key, Interrupt);
+        if (key.Charge >= 1)
+        {
+            if (!castingHandler.CastIfReady(key, Interrupt))
+                lastFailedCast = Stopwatch.GetTimestamp();
+            else if (playerReader.AuraDataRestricted &&
+                key.Name.Equals("Aspect of the Monkey", System.StringComparison.OrdinalIgnoreCase))
+                confirmedMonkeyWhileAuraRestricted = true;
+        }
     }
 
     private bool Interrupt()

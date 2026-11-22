@@ -33,7 +33,9 @@ public sealed record NavmeshPathDiagnostic(
 public readonly record struct NavmeshPathQueryOptions(
     float JitterYards,
     int? JitterSeed,
-    float EdgeMarginYards);
+    float EdgeMarginYards,
+    bool DestinationHeightInferred = false,
+    bool AllowInferredStartRecovery = false);
 
 /// <summary>
 /// Result and diagnostics captured from one serialized pathfinder execution.

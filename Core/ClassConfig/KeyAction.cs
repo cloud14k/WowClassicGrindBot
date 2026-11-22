@@ -30,6 +30,10 @@ public sealed partial class KeyAction
     public string Key { get; set; } = string.Empty;
     public BindingID BindingID { get; set; }
     public int Slot { get; set; }
+
+    // A literal key can be mapped by an in-game action bar independently of
+    // the slot whose metadata was inferred from the configured key.
+    public bool UseActionBarReadings { get; set; } = true;
     public int SlotIndex { get; private set; }
     public int SpellId { get; set; }
 
@@ -209,6 +213,14 @@ public sealed partial class KeyAction
     private RecordInt globalTime = null!;
     private int canRunTime;
     private bool canRun;
+    private long retryAfterTimestamp;
+
+    public void DelayUnconfirmedRetry(int milliseconds)
+    {
+        retryAfterTimestamp = System.Diagnostics.Stopwatch.GetTimestamp() +
+            System.Diagnostics.Stopwatch.Frequency * milliseconds / 1000;
+        canRunTime = -1;
+    }
 
     private int canBeInterruptedTime;
     private bool canBeInterrupted;
@@ -340,6 +352,9 @@ public sealed partial class KeyAction
 
     public bool CanRun()
     {
+        if (System.Diagnostics.Stopwatch.GetTimestamp() < retryAfterTimestamp)
+            return false;
+
         if (canRunTime == globalTime.Value)
             return canRun;
 

@@ -65,6 +65,49 @@ public sealed class NavmeshEndpointResolver
             : TryResolveColumn(wow, startIndoors, preferZ, ref polyRef, ref resolvedWow);
     }
 
+    // A stale live height may only be discarded when the player's actual XY is
+    // covered by one surface. Polygons can differ slightly at their seams.
+    public bool TryResolveUniqueSurface(Vector3 wow, out long polyRef, out Vector3 resolvedWow)
+    {
+        const float seamHeightToleranceYd = 1f;
+        polyRef = 0;
+        resolvedWow = wow;
+        Vector3 rc = NavmeshCoords.ToRc(new(wow.X, wow.Y, 0));
+        collector.Reset();
+        DtStatus status = query.QueryPolygons(rc, new Vector3(HorizontalExtent, VerticalExtentColumn, HorizontalExtent),
+            filter, collector);
+        if (!status.Succeeded() || collector.Refs.Count == MaxColumnCandidates)
+            return false;
+
+        float minHeight = float.PositiveInfinity;
+        float maxHeight = float.NegativeInfinity;
+        long nearestRef = 0;
+        Vector3 nearest = default;
+        foreach (long candidate in collector.Refs)
+        {
+            if (!query.ClosestPointOnPoly(candidate, rc, out Vector3 point, out bool overPoly).Succeeded() || !overPoly)
+                continue;
+
+            minHeight = MathF.Min(minHeight, point.Y);
+            maxHeight = MathF.Max(maxHeight, point.Y);
+            if (maxHeight - minHeight > seamHeightToleranceYd)
+                return false;
+
+            if (nearestRef == 0 || MathF.Abs(point.Y - wow.Z) < MathF.Abs(nearest.Y - wow.Z))
+            {
+                nearestRef = candidate;
+                nearest = point;
+            }
+        }
+
+        if (nearestRef == 0)
+            return false;
+
+        polyRef = nearestRef;
+        resolvedWow = NavmeshCoords.ToWow(nearest);
+        return true;
+    }
+
     /// <summary>
     /// Every walkable surface stacked in the column around an rc-space point,
     /// nearest-to-<paramref name="preferRcY"/> first. The pathfinder uses this
@@ -88,7 +131,8 @@ public sealed class NavmeshEndpointResolver
 
         foreach (long refs in collector.Refs)
         {
-            if (query.ClosestPointOnPoly(refs, rcCenter, out Vector3 closest, out _).Succeeded())
+            if (query.ClosestPointOnPoly(refs, rcCenter, out Vector3 closest, out _).Succeeded() &&
+                WithinHorizontalExtents(rcCenter, closest))
             {
                 into.Add((refs, closest));
             }
@@ -143,7 +187,8 @@ public sealed class NavmeshEndpointResolver
         candidates.Clear();
         foreach (long refs in collector.Refs)
         {
-            if (query.ClosestPointOnPoly(refs, rcCenter, out Vector3 closest, out _).Succeeded())
+            if (query.ClosestPointOnPoly(refs, rcCenter, out Vector3 closest, out _).Succeeded() &&
+                WithinHorizontalExtents(rcCenter, closest))
             {
                 candidates.Add(new Candidate(refs, closest));
             }
@@ -164,14 +209,22 @@ public sealed class NavmeshEndpointResolver
         // a different floor than the client would call the player's own.
         if (preferZ.HasValue)
         {
+            Candidate? nearest = null;
+            float nearestDelta = PreferZToleranceYd;
             for (int i = 0; i < candidates.Count; i++)
             {
-                if (MathF.Abs(candidates[i].RcPos.Y - preferZ.Value) <= PreferZToleranceYd)
+                float delta = MathF.Abs(candidates[i].RcPos.Y - preferZ.Value);
+                if (delta <= nearestDelta)
                 {
-                    polyRef = candidates[i].PolyRef;
-                    resolvedWow = NavmeshCoords.ToWow(candidates[i].RcPos);
-                    return true;
+                    nearest = candidates[i];
+                    nearestDelta = delta;
                 }
+            }
+            if (nearest is { } match)
+            {
+                polyRef = match.PolyRef;
+                resolvedWow = NavmeshCoords.ToWow(match.RcPos);
+                return true;
             }
         }
 
@@ -197,6 +250,10 @@ public sealed class NavmeshEndpointResolver
         resolvedWow = NavmeshCoords.ToWow(pick.RcPos);
         return true;
     }
+
+    private static bool WithinHorizontalExtents(Vector3 requested, Vector3 resolved) =>
+        MathF.Abs(requested.X - resolved.X) <= HorizontalExtent &&
+        MathF.Abs(requested.Z - resolved.Z) <= HorizontalExtent;
 
     private sealed class ColumnCollector : IDtPolyQuery
     {

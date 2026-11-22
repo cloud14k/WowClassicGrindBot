@@ -50,6 +50,7 @@ public sealed partial class StuckDetector
     private int attemptCount;
     public int AttemptCount => attemptCount;
     public bool IsRecovering => attemptCount > 0;
+    public bool CanAttemptRecovery => UnstuckMs >= UNSTUCK_AFTER_MS;
 
     // Closest the target has ever been on this attempt, and when that happened. A
     // last-reading comparison cannot tell a yard of shuffling apart from covering ground;
@@ -133,18 +134,11 @@ public sealed partial class StuckDetector
         if (bits.Falling())
             return;
 
-        if (UnstuckMs < UNSTUCK_AFTER_MS)
+        if (!CanAttemptRecovery)
         {
-            // Rate limit, because this branch cannot be trusted to be entered
-            // slowly. A spline advances its lookahead every tick and re-seeds
-            // SetTargetLocation with it, which Resets attemptTime - so UnstuckMs
-            // restarts before it ever reaches UNSTUCK_AFTER_MS. The ladder then
-            // never escalates past attempt 0, never logs, and this jump fires on
-            // every single frame: the character pogo-jumps in place and the
-            // spacebar looks stuck down.
-            if (!bits.Flying() && !input.Jump.OnCooldown())
-                input.PressJump(token);
-
+            // A fresh target or normal movement reset starts a quiet grace
+            // interval. Jumping here bypasses the recovery rate limit and
+            // disrupts steering every time stationary feedback arrives.
             return;
         }
 

@@ -16,6 +16,10 @@
         <h1>Saved! - Please wait until restart! And press <b>Reload</b> when it prompts!</h1>
         <span class="row col-md-12">@playerClass</span>
     }
+    @if (autoError != null)
+    {
+        <div class="alert alert-warning" role="alert">@autoError <a href="/Screenshot" target="_blank" rel="noopener">查看游戏截图</a></div>
+    }
     @if (FrameConfig.Exists())
     {
         <h1>Frame Configuration file already exists</h1>
@@ -160,6 +164,7 @@
 
     private bool disabled = true;
     private bool saved = false;
+    private string? autoError;
     private bool manual { get; set; } = false;
     private string manualButtonText { get; set; } = "Start";
     private string manualButtonStyle => manualButtonText == "Start" ? "btn-primary" : "btn-danger";
@@ -219,10 +224,27 @@
             NavigationManager.NavigateTo("/RestartServer");
     }
 
-    public async void StartAutoConfigure()
+    public async Task StartAutoConfigure()
     {
-        await Task.Delay(1);
-        bool success = frameConfigurator.StartAutoConfig();
+        disabled = true;
+        autoError = null;
+        bool success;
+        try
+        {
+            success = await Task.Run(frameConfigurator.StartAutoConfig);
+            if (!success)
+                autoError = "自动校准未完成。请查看下方日志。";
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Automatic frame calibration failed");
+            autoError = "自动校准失败。请查看下方日志。";
+            success = false;
+        }
+        finally
+        {
+            disabled = FrameConfig.Exists();
+        }
         OnUpdate();
         if (success)
             NavigationManager.NavigateTo("/RestartServer");

@@ -13,8 +13,9 @@ using DotRecast.Detour.Io;
 namespace PPather.Navmesh;
 
 /// <summary>
-/// Immutable tile coverage captured after complete-continent validation, or
-/// the explicitly configured operator-pinned regional validation.
+/// Immutable tile coverage captured after continent/region manifest validation.
+/// DNM bytes must pass integrity checks either during full verification or
+/// on demand before NavmeshTileCache admits them to the runtime mesh.
 /// </summary>
 public sealed class ForeverNavmeshRuntimeCoverage
 {
@@ -144,9 +145,27 @@ public static class ForeverNavmeshCacheManifest
     public static ForeverNavmeshRuntimeCoverage ReadCoverageForRuntime(string cacheDirectory,
         string expectedProduct, int expectedBuild, string expectedSettingsHash, int expectedMapId,
         string expectedContinent)
+        => ReadRuntimeCoverage(cacheDirectory, expectedProduct, expectedBuild, expectedSettingsHash,
+            expectedMapId, expectedContinent, validateTileFiles: true);
+
+    /// <summary>
+    /// Validates manifest identity, complete coverage and supporting evidence without
+    /// opening every DNM. NavmeshTileCache must verify each tile's hash and header
+    /// against this index before admitting its bytes to the runtime mesh.
+    /// </summary>
+    public static ForeverNavmeshRuntimeCoverage ReadCoverageIndexForRuntime(string cacheDirectory,
+        string expectedProduct, int expectedBuild, string expectedSettingsHash, int expectedMapId,
+        string expectedContinent)
+        => ReadRuntimeCoverage(cacheDirectory, expectedProduct, expectedBuild, expectedSettingsHash,
+            expectedMapId, expectedContinent, validateTileFiles: false);
+
+    private static ForeverNavmeshRuntimeCoverage ReadRuntimeCoverage(string cacheDirectory,
+        string expectedProduct, int expectedBuild, string expectedSettingsHash, int expectedMapId,
+        string expectedContinent, bool validateTileFiles)
     {
         ManifestSnapshot manifest = ReadAndValidateFiles(cacheDirectory, expectedProduct,
-            expectedBuild, expectedSettingsHash, expectedMapId, expectedContinent);
+            expectedBuild, expectedSettingsHash, expectedMapId, expectedContinent,
+            validateTileFiles: validateTileFiles);
         ValidateContinentEligibility(manifest);
         return new ForeverNavmeshRuntimeCoverage(expectedProduct, expectedBuild, expectedSettingsHash,
             expectedMapId, expectedContinent, manifest.ExpectedTiles, manifest.DnmSha256s, manifest.EmptyTiles);
@@ -160,6 +179,19 @@ public static class ForeverNavmeshCacheManifest
     public static ForeverNavmeshRuntimeCoverage ReadCoverageForRegion(string cacheDirectory,
         string expectedProduct, int expectedBuild, string expectedSettingsHash, int expectedMapId,
         string expectedContinent, SharedLib.ForeverNavmeshRegionOptions region)
+        => ReadRegionalCoverage(cacheDirectory, expectedProduct, expectedBuild, expectedSettingsHash,
+            expectedMapId, expectedContinent, region, validateTileFiles: true);
+
+    /// <summary>Regional index validation with DNM integrity enforced on tile load.</summary>
+    public static ForeverNavmeshRuntimeCoverage ReadCoverageIndexForRegion(string cacheDirectory,
+        string expectedProduct, int expectedBuild, string expectedSettingsHash, int expectedMapId,
+        string expectedContinent, SharedLib.ForeverNavmeshRegionOptions region)
+        => ReadRegionalCoverage(cacheDirectory, expectedProduct, expectedBuild, expectedSettingsHash,
+            expectedMapId, expectedContinent, region, validateTileFiles: false);
+
+    private static ForeverNavmeshRuntimeCoverage ReadRegionalCoverage(string cacheDirectory,
+        string expectedProduct, int expectedBuild, string expectedSettingsHash, int expectedMapId,
+        string expectedContinent, SharedLib.ForeverNavmeshRegionOptions region, bool validateTileFiles)
     {
         ArgumentNullException.ThrowIfNull(region);
         if (region.MapId != expectedMapId || region.Continent != expectedContinent ||
@@ -167,7 +199,8 @@ public static class ForeverNavmeshCacheManifest
             throw new InvalidDataException("Explicit Forever region identity or pinned manifest SHA-256 is invalid.");
 
         ManifestSnapshot manifest = ReadAndValidateFiles(cacheDirectory, expectedProduct,
-            expectedBuild, expectedSettingsHash, expectedMapId, expectedContinent, region.ManifestSha256);
+            expectedBuild, expectedSettingsHash, expectedMapId, expectedContinent, region.ManifestSha256,
+            validateTileFiles);
         if (manifest.Scope != "explicit_adt_and_tile_set" ||
             !manifest.CompleteForRequestedSourcesAndTiles || manifest.CompleteForContinent ||
             manifest.PublishableAsContinentCache ||
@@ -212,7 +245,7 @@ public static class ForeverNavmeshCacheManifest
 
     private static ManifestSnapshot ReadAndValidateFiles(string cacheDirectory, string expectedProduct,
         int expectedBuild, string expectedSettingsHash, int expectedMapId, string? expectedContinent,
-        string? expectedManifestSha256 = null)
+        string? expectedManifestSha256 = null, bool validateTileFiles = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(cacheDirectory);
         ArgumentException.ThrowIfNullOrWhiteSpace(expectedProduct);
@@ -285,7 +318,7 @@ public static class ForeverNavmeshCacheManifest
         bool publishable = ReadOptionalBool(root, "publishable_as_continent_cache");
         Dictionary<(int X, int Y), string> sourceHashes = ReadSourceAdtHashes(root, manifestPath);
         HashSet<(int X, int Y)> sourceAdts = sourceHashes.Keys.ToHashSet();
-        TileRecord[] tiles = ReadAndValidateTiles(cacheDirectory, root, manifestPath);
+        TileRecord[] tiles = ReadAndValidateTiles(cacheDirectory, root, manifestPath, validateTileFiles);
         HashSet<(int X, int Z)> emptyTiles = ReadEmptyNavmeshTiles(cacheDirectory, root,
             manifestPath, product, build, mapId, settingsHash, sourceHashes);
         (string tileListFile, string tileListSha256, string tileListProduct, int tileListBuild,
@@ -398,7 +431,8 @@ public static class ForeverNavmeshCacheManifest
         return result;
     }
 
-    private static TileRecord[] ReadAndValidateTiles(string cacheDirectory, JsonElement root, string manifestPath)
+    private static TileRecord[] ReadAndValidateTiles(string cacheDirectory, JsonElement root, string manifestPath,
+        bool validateTileFiles)
     {
         if (!root.TryGetProperty("tiles", out JsonElement tiles) || tiles.ValueKind != JsonValueKind.Array)
         {
@@ -422,6 +456,10 @@ public static class ForeverNavmeshCacheManifest
                 throw new InvalidDataException($"Forever navmesh manifest has an invalid or duplicate tile record: {manifestPath}");
             }
 
+            records.Add(new TileRecord(x, z, file, sha256));
+            if (!validateTileFiles)
+                continue;
+
             string tilePath = Path.Combine(cacheDirectory, file);
             if (!File.Exists(tilePath))
             {
@@ -435,8 +473,13 @@ public static class ForeverNavmeshCacheManifest
             }
 
             ValidateDnmHeader(tilePath, x, z);
-            records.Add(new TileRecord(x, z, file, sha256));
         }
+
+        // Unlisted files cannot enter an indexed runtime mesh: Request only
+        // queues baked records in the validated coverage. Keep the full disk
+        // inventory check for publication and explicit offline verification.
+        if (!validateTileFiles)
+            return [.. records];
 
         HashSet<string> actualFiles = Directory.EnumerateFiles(cacheDirectory, "*.dnm")
             .Select(Path.GetFileName)

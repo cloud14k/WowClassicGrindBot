@@ -25,7 +25,7 @@ using SharedLib;
 
 namespace CoreTests;
 
-internal static class P45GeometryRegression
+internal static partial class P45GeometryRegression
 {
     public static void Run()
     {
@@ -36,9 +36,15 @@ internal static class P45GeometryRegression
         Directory.CreateDirectory(root);
 
         RunCoverageBoundaryRegression(root);
+        RunOnDemandCacheRegression(root);
         RunNativeCoordinateContractRegression(root);
         RunExplicitRegionRegression(root);
         RunConnectedSurfaceRegression(root);
+        RunColumnHeightPreferenceRegression(root);
+        RunUnknownDestinationRoofRegression(root);
+        RunPrefetchedEndpointWaitRegression(root);
+        RunShortRouteDetourRegression(root);
+        RunCertifiedEmptyEdgeRegression(root);
 
         string leftPath = WriteFixture(root, "adt46_33.rawgeo.json", 46, 33, 70094, 100f, false);
         string rightPath = WriteFixture(root, "adt46_34.rawgeo.json", 46, 34, 70094, 100f, false);
@@ -188,6 +194,10 @@ internal static class P45GeometryRegression
         };
         ForeverNavmeshRuntimeCoverage Read() => ForeverNavmeshCacheManifest.ReadCoverageForRegion(cache,
             "wow_cn_beta", 70094, profile.SettingsHash, 0, "Azeroth", region);
+        ForeverNavmeshRuntimeCoverage ReadIndex() => ForeverNavmeshCacheManifest.ReadCoverageIndexForRegion(cache,
+            "wow_cn_beta", 70094, profile.SettingsHash, 0, "Azeroth", region);
+        if (!ReadIndex().BakedTiles.ToHashSet().SetEquals(Read().BakedTiles))
+            throw new InvalidOperationException("Regional index coverage differs from full validation.");
         if (!Read().ContainsBakedTile(69, 121) || Read().ContainsExpectedTile(70, 121))
             throw new InvalidOperationException("Explicit regional runtime did not enforce its exact target coverage.");
         ExpectFailure(() => ForeverNavmeshCacheManifest.ValidateForRuntime(cache, "wow_cn_beta", 70094,
@@ -195,9 +205,11 @@ internal static class P45GeometryRegression
         string originalPin = region.ManifestSha256;
         region.ManifestSha256 = new string('0', 64);
         ExpectFailure(() => Read(), "A regional manifest bypassed its operator pin.");
+        ExpectFailure(() => ReadIndex(), "A regional index bypassed its operator pin.");
         region.ManifestSha256 = originalPin;
         region.SourceAdts = [[46, 34]];
         ExpectFailure(() => Read(), "A region with the wrong source ADT set was accepted.");
+        ExpectFailure(() => ReadIndex(), "A regional index accepted the wrong source ADTs.");
         region.SourceAdts = [[46, 33]];
         region.Tiles = [[70, 121]];
         ExpectFailure(() => Read(), "A region with a different target set was accepted.");
@@ -229,6 +241,24 @@ internal static class P45GeometryRegression
             if (service.DoSearchAtLocations(new(-890, -7790, 100, 0), new(-870, -7770, 120, 0), SearchStrategy.A_Star) is not null ||
                 service.LatestNavmeshQueryResult?.Diagnostic?.Reason != NavmeshPathFailureReason.NoWalkableSurface)
                 throw new InvalidOperationException("An explicit Forever destination was silently changed to another floor by the wide endpoint retry.");
+            if (service.DoSearchAtLocations(new(-890, -7790, 100, 0), new(-870, -7770, 120, 0), SearchStrategy.A_Star,
+                    destinationHeightInferred: true) is null || service.LatestNavmeshQueryResult?.Diagnostic is not null)
+                throw new InvalidOperationException("A height inferred from the navmesh was treated as an explicit destination floor.");
+            if (service.DoSearchAtLocations(new(-890, -7790, 100, 0), new(-870, -7770, -100, 0), SearchStrategy.A_Star,
+                    destinationHeightInferred: true) is null || service.LatestNavmeshQueryResult?.Diagnostic is not null)
+                throw new InvalidOperationException("A distant inferred basement height prevented resolving the real destination surface.");
+
+            Core.IPPather local = new Core.LocalPathingApi(NullLogger<Core.LocalPathingApi>.Instance, service);
+            Vector3 staleStart = new(-890, -7790, 180);
+            Vector3 destination = new(-870, -7770, 100);
+            Vector3[] recovered = local.FindPlayerRoute(1453, false, staleStart, destination);
+            if (recovered.Length == 0 || recovered[0].Z is < 99 or > 101 ||
+                service.LatestNavmeshQueryResult is not { Diagnostic: null, Stats.StartHeightRecovered: true })
+                throw new InvalidOperationException("Live navigation did not recover a stale outdoor start on a single walkable surface.");
+            if (local.FindWorldRoute(1453, false, staleStart, destination).Length != 0 ||
+                local.FindPlayerRoute(1453, true, staleStart, destination).Length != 0 ||
+                local.FindPlayerRoute(1453, false, staleStart, destination with { Z = 120 }).Length != 0)
+                throw new InvalidOperationException("Live height recovery relaxed an explicit endpoint or an indoor start.");
         }
         File.AppendAllText(Path.Combine(cache, "manifest.json"), " ");
         ExpectFailure(() => Read(), "A regional manifest changed after pinning was accepted.");
@@ -295,6 +325,187 @@ internal static class P45GeometryRegression
         NavmeshPathQueryResult unreachableFloor = pathfinder.FindPathWithResult(lowerStart, to, null);
         if (unreachableFloor.Diagnostic is null || unreachableFloor.Stats.Retargeted)
             throw new InvalidOperationException("An unreachable explicit upper floor was replaced with the reachable floor four yards below it.");
+    }
+
+    private static void RunColumnHeightPreferenceRegression(string root)
+    {
+        string cache = Path.Combine(root, "column-height-preference");
+        WriteCache(cache, "wow_cn_beta", 70094, 0, "column-test", "continent", true, true, "Azeroth");
+        NavmeshCoords.GetTileWowBounds(1, 2, out float minX, out float minY, out float maxX, out float maxY);
+        DtMeshData floors = DtNavMeshBuilder.CreateNavMeshData(new()
+        {
+            verts = [20,10,20, 20,10,100, 100,10,100, 100,10,20,
+                20,14,20, 20,14,100, 100,14,100, 100,14,20],
+            vertCount = 8, polys = [0,1,2,3,65535,65535, 65535,65535,65535,65535,65535,65535,
+                4,5,6,7,65535,65535, 65535,65535,65535,65535,65535,65535],
+            polyFlags = [1,1], polyAreas = [0,0], polyCount = 2, nvp = NavmeshSettings.VertsPerPoly,
+            bmin = new(minY, 0, minX), bmax = new(maxY, 20, maxX), cs = 1, ch = 1,
+            walkableHeight = 1.6f, walkableRadius = 0.5f, walkableClimb = 1.6f,
+            buildBvTree = true, tileX = 1, tileZ = 2,
+        });
+        using (BinaryWriter writer = new(File.Create(Path.Combine(cache, "tile_1_2.dnm"))))
+            new DtMeshDataWriter().Write(writer, floors, RcByteOrder.LITTLE_ENDIAN, false);
+        string manifestPath = Path.Combine(cache, "manifest.json");
+        JsonObject manifest = JsonNode.Parse(File.ReadAllText(manifestPath))!.AsObject();
+        manifest["tiles"]![0]!["sha256"] = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Path.Combine(cache, "tile_1_2.dnm")))).ToLowerInvariant();
+        File.WriteAllText(manifestPath, manifest.ToJsonString());
+        ForeverNavmeshRuntimeCoverage coverage = ForeverNavmeshCacheManifest.ReadCoverageForRuntime(cache,
+            "wow_cn_beta", 70094, "column-test", 0, "Azeroth");
+        using NavmeshPathfinder nav = CreateDiagnosticPathfinder(cache, coverage);
+        Vector3 from = new(minX+40, minY+40, 10), to = new(minX+80, minY+80, 0);
+        if (!nav.TryResolvePlayerPosition(new(from.X, from.Y, 0), true, out Vector3 indoor, out _) ||
+            MathF.Abs(indoor.Z-10) > 0.1f)
+            throw new InvalidOperationException("An indoor wander start did not use the route resolver's lower-floor rule.");
+        NavmeshPathQueryResult path = nav.FindPathWithResult(from, to, false);
+        if (path.Path is null || path.Diagnostic is not null || MathF.Abs(path.Path.GetLast.Z-10) > 0.1f)
+            throw new InvalidOperationException($"A known lower start and unknown-height destination selected the higher disconnected floor within the 5yd height band: {path.Diagnostic?.Reason}, last={path.Path?.GetLast}, gap={path.Stats.EndGapYd}, resolved={path.Stats.ResolveShiftYd}.");
+        NavmeshPathQueryResult failedOtherFloor = nav.FindPathWithResult(new(from.X,from.Y,14), new(to.X,to.Y,10), false);
+        if (failedOtherFloor.Diagnostic is null) throw new InvalidOperationException("Disconnected explicit floors unexpectedly connected.");
+        NavmeshPathQueryResult afterFailure = nav.FindPathWithResult(new(from.X,from.Y,0), to, false);
+        if (afterFailure.Path is null || afterFailure.Diagnostic is not null || MathF.Abs(afterFailure.Path.GetFirst.Z-10)>0.1f)
+            throw new InvalidOperationException("A failed query on another floor poisoned the next player's remembered start surface.");
+
+        NavmeshPathQueryResult ambiguous = nav.FindPathWithResult(new(from.X, from.Y, 100), to, false,
+            new(0, null, 1.5f, AllowInferredStartRecovery: true));
+        if (ambiguous.Path is not null || ambiguous.Diagnostic?.Reason != NavmeshPathFailureReason.NoWalkableSurface ||
+            ambiguous.Stats.StartHeightRecovered)
+            throw new InvalidOperationException("Live height recovery guessed a floor at an ambiguous outdoor start.");
+    }
+
+    private static void RunUnknownDestinationRoofRegression(string root)
+    {
+        string cache = Path.Combine(root, "unknown-destination-roof");
+        WriteCache(cache, "wow_cn_beta", 70094, 0, "roof-test", "continent", true, true, "Azeroth");
+        TileGeometry bounds = CreateWalkableGeometry(1, 2);
+        float x = bounds.BMin.X, z = bounds.BMin.Z;
+        // A gentle, connected slope, with a disconnected roof over its far end.
+        // The destination's ground is >5yd above the start: a local height band
+        // alone cannot choose it, but reachability can.
+        DtMeshData baked = DtNavMeshBuilder.CreateNavMeshData(new()
+        {
+            verts = [10,10,10, 10,10,110, 110,20,110, 110,20,10,
+                85,90,25, 85,90,55, 115,90,55, 115,90,25],
+            vertCount = 8, polys = [0,1,2,3,65535,65535, 65535,65535,65535,65535,65535,65535,
+                4,5,6,7,65535,65535, 65535,65535,65535,65535,65535,65535],
+            polyFlags = [1,1], polyAreas = [0,0], polyCount = 2, nvp = NavmeshSettings.VertsPerPoly,
+            bmin = bounds.BMin, bmax = bounds.BMax, cs = 1, ch = 1,
+            walkableHeight = 1.6f, walkableRadius = 0.5f, walkableClimb = 1.6f,
+            buildBvTree = true, tileX = 1, tileZ = 2,
+        });
+        string file = Path.Combine(cache, "tile_1_2.dnm");
+        using (BinaryWriter writer = new(File.Create(file)))
+            new DtMeshDataWriter().Write(writer, baked, RcByteOrder.LITTLE_ENDIAN, true);
+        string manifestPath = Path.Combine(cache, "manifest.json");
+        JsonObject manifest = JsonNode.Parse(File.ReadAllText(manifestPath))!.AsObject();
+        manifest["tiles"]![0]!["sha256"] = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file))).ToLowerInvariant();
+        File.WriteAllText(manifestPath, manifest.ToJsonString());
+        ForeverNavmeshRuntimeCoverage coverage = ForeverNavmeshCacheManifest.ReadCoverageForRuntime(cache,
+            "wow_cn_beta", 70094, "roof-test", 0, "Azeroth");
+        using NavmeshPathfinder nav = CreateDiagnosticPathfinder(cache, coverage);
+        Vector3 start = NavmeshCoords.ToWow(new(x+20,11,z+40));
+        Vector3 roof = NavmeshCoords.ToWow(new(x+100,90,z+40));
+        // Run the explicit failure first to exercise the stalled-query memo too.
+        NavmeshPathQueryResult explicitRoof = nav.FindPathWithResult(start, roof, false);
+        if (explicitRoof.Diagnostic is null) throw new InvalidOperationException("An explicit disconnected roof was accepted.");
+        NavmeshPathQueryResult ground = nav.FindPathWithResult(start, new(roof.X, roof.Y, 0), false);
+        if (ground.Path is null || ground.Diagnostic is not null || ground.Path.GetLast.Z is < 17 or > 22 ||
+            ForeverRegionRuntimeRegression.CountBlockedSegments(nav, ground.Path.locations) != 0)
+            throw new InvalidOperationException($"An unknown-height uphill destination could not reach the ground under a roof: {ground.Diagnostic?.Reason}, last={ground.Path?.GetLast}, retarget={ground.Stats.Retargeted}.");
+    }
+
+    private static void RunPrefetchedEndpointWaitRegression(string root)
+    {
+        string cache = Path.Combine(root, "prefetched-endpoint-wait");
+        WriteDnm(cache, 1, 2);
+        using NavmeshPathfinder nav = CreateDiagnosticPathfinder(cache, null);
+        Vector3 point = TileWorldPoint(1, 2);
+        Task ensure;
+        using ManualResetEventSlim entered = new(false);
+        bool returnedBeforeLoad;
+        nav.Tiles.Lock.EnterReadLock();
+        try
+        {
+            // Prefetch owns the in-flight request, but cannot publish the tile
+            // while this read lock is held. Ensure must join that request.
+            nav.Tiles.Prefetch(1, 2);
+            ensure = Task.Run(() => { entered.Set(); nav.Tiles.EnsureTilesForSegment(point, point); });
+            if (!entered.Wait(1000)) throw new InvalidOperationException("Endpoint waiter did not start.");
+            returnedBeforeLoad = ensure.Wait(150);
+        }
+        finally { nav.Tiles.Lock.ExitReadLock(); }
+        if (!ensure.Wait(3000)) throw new InvalidOperationException("Endpoint load did not finish after releasing the tile lock.");
+        if (returnedBeforeLoad) throw new InvalidOperationException("An endpoint ensure returned before its already-prefetched tile was loaded.");
+    }
+
+    private static void RunShortRouteDetourRegression(string root)
+    {
+        string cache = Path.Combine(root, "short-route-detour");
+        Directory.CreateDirectory(cache);
+        TileGeometry origin = CreateWalkableGeometry(2, 2);
+        float x = origin.BMin.X, z = origin.BMin.Z, size = NavmeshSettings.TileWorldSize;
+        List<float> vertices = [];
+        List<int> triangles = [];
+        void AddQuad(float x0, float z0, float x1, float z1)
+        {
+            int first = vertices.Count / 3;
+            vertices.AddRange([x0,10,z0, x0,10,z1, x1,10,z0, x1,10,z1]);
+            triangles.AddRange([first, first+1, first+2, first+2, first+1, first+3]);
+        }
+        // A wall splits the two endpoint tiles. The only connection is above
+        // them, in the next row of tiles, despite the endpoints being 40yd apart.
+        AddQuad(x-4, z-4, x+size-10, z+size*2+4);
+        AddQuad(x+size+10, z-4, x+size*2+4, z+size*2+4);
+        AddQuad(x+size-12, z+size+20, x+size+12, z+size*2+4);
+        for (int tx = 2; tx <= 3; tx++)
+        for (int tz = 2; tz <= 3; tz++)
+        {
+            TileGeometry bounds = CreateWalkableGeometry(tx, tz);
+            DtMeshData tile = NavmeshTileBuilder.Bake(new TileGeometry
+            {
+                GroundVerts = vertices.ToArray(), GroundTris = triangles.ToArray(),
+                LiquidVerts = [], LiquidTris = [], LiquidAreas = [], BMin = bounds.BMin, BMax = bounds.BMax,
+            }, tx, tz, new NavmeshBakeOptions())!;
+            using BinaryWriter writer = new(File.Create(Path.Combine(cache, $"tile_{tx}_{tz}.dnm")));
+            new DtMeshDataWriter().Write(writer, tile, RcByteOrder.LITTLE_ENDIAN, true);
+        }
+        using NavmeshPathfinder nav = CreateDiagnosticPathfinder(cache, null);
+        Vector3 from = NavmeshCoords.ToWow(new(x+size-20, 10, z+40));
+        Vector3 to = NavmeshCoords.ToWow(new(x+size+20, 10, z+40));
+        NavmeshPathQueryResult path = nav.FindPathWithResult(from, to, false);
+        if (path.Path is null || path.Diagnostic is not null || path.Stats.EndGapYd > 0.5f ||
+            !path.Path.locations.Any(point => NavmeshCoords.ToRc(point).Z > z+size+15))
+            throw new InvalidOperationException($"A short route did not load the neighboring tiles needed to detour around a wall: {path.Diagnostic?.Reason}, gap={path.Stats.EndGapYd}.");
+    }
+
+    private static void RunCertifiedEmptyEdgeRegression(string root)
+    {
+        string cache = Path.Combine(root, "certified-empty-edge");
+        WriteCache(cache, "wow_cn_beta", 70094, 0, "empty-edge-test", "continent", true, true, "Azeroth");
+        TileGeometry bounds = CreateWalkableGeometry(1, 2);
+        float x0 = bounds.BMin.X-4, z0 = bounds.BMin.Z-4, x1 = bounds.BMax.X+4, z1 = bounds.BMax.Z+4;
+        DtMeshData groundTile = NavmeshTileBuilder.Bake(new TileGeometry
+        {
+            GroundVerts = [x0,10,z0, x0,10,z1, x1,10,z0, x1,10,z1], GroundTris = [0,1,2,2,1,3],
+            LiquidVerts = [], LiquidTris = [], LiquidAreas = [], BMin = bounds.BMin, BMax = bounds.BMax,
+        }, 1, 2, new NavmeshBakeOptions())!;
+        string tilePath = Path.Combine(cache, "tile_1_2.dnm");
+        using (BinaryWriter writer = new(File.Create(tilePath)))
+            new DtMeshDataWriter().Write(writer, groundTile, RcByteOrder.LITTLE_ENDIAN, true);
+        string manifestPath = Path.Combine(cache, "manifest.json");
+        JsonObject manifest = JsonNode.Parse(File.ReadAllText(manifestPath))!.AsObject();
+        manifest["tiles"]![0]!["sha256"] = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(tilePath))).ToLowerInvariant();
+        File.WriteAllText(manifestPath, manifest.ToJsonString());
+        AddVerifiedEmptyTile(cache, "wow_cn_beta", 70094, 0, "empty-edge-test", (2, 2));
+        ForeverNavmeshRuntimeCoverage coverage = ForeverNavmeshCacheManifest.ReadCoverageForRuntime(cache,
+            "wow_cn_beta", 70094, "empty-edge-test", 0, "Azeroth");
+        using NavmeshPathfinder nav = CreateDiagnosticPathfinder(cache, coverage);
+        NavmeshCoords.GetTileWowBounds(1, 2, out float minX, out _, out _, out float maxY);
+        Vector3 ground = new(minX + 40, maxY - 5, 10);
+        Vector3 edge = new(minX + 40, maxY + 0.5f, 10);
+        NavmeshPathQueryResult path = nav.FindPathWithResult(ground, edge, false);
+        NavmeshPathQueryResult reverse = nav.FindPathWithResult(edge, ground, false);
+        if (path.Path is null || path.Diagnostic is not null || reverse.Path is null || reverse.Diagnostic is not null)
+            throw new InvalidOperationException("A point next to an empty-tile seam was rejected before snapping to the adjacent walkable tile.");
     }
 
     private static void RunMultiAdtSourceIdentityRegression(string root)

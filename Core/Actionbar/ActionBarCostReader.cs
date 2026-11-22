@@ -80,6 +80,9 @@ public sealed class ActionBarCostReader : IReader
     [SkipLocalsInit]
     public ActionBarCost Get(KeyAction keyAction, int costIndex = 0)
     {
+        if (!keyAction.UseActionBarReadings)
+            return DefaultCost;
+
         int slotIdx = keyAction.SlotIndex;
         int index = (slotIdx * NUM_OF_COST) + costIndex;
         return Data[index];

@@ -54,6 +54,9 @@ public sealed class ActionBarCooldownReader : IReader
 
     public int Get(KeyAction keyAction)
     {
+        if (!keyAction.UseActionBarReadings)
+            return 0;
+
         int index = keyAction.SlotIndex;
 
         ref readonly Data d = ref data[index];

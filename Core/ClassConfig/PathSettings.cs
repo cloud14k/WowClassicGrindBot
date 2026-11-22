@@ -54,9 +54,12 @@ public sealed partial class PathSettings
     public bool RouteIsDense { get; set; }
 
     public bool WorldCoords { get; private set; }
+    [Newtonsoft.Json.JsonIgnore]
+    public int WorldMapId { get; private set; } = -1;
     public Vector3[] OriginalMapPath { get; private set; } = Array.Empty<Vector3>();
 
     public Vector3[] Path = Array.Empty<Vector3>();
+    private Vector3[]? convertedPath;
 
     public string FileName =>
         !string.IsNullOrEmpty(OverridePathFilename)
@@ -115,7 +118,7 @@ public sealed partial class PathSettings
 
     public void ConvertToWorldCoords(ILogger logger, WorldMapAreaDB worldMapAreaDB)
     {
-        if (Path.Length == 0)
+        if (Path.Length == 0 || (WorldCoords && ReferenceEquals(Path, convertedPath)))
             return;
 
         int uiMapId;
@@ -157,7 +160,9 @@ public sealed partial class PathSettings
         Array.Copy(Path, OriginalMapPath, Path.Length);
 
         worldMapAreaDB.ToWorldXY_FlipXY(uiMapId, Path);
+        WorldMapId = worldMapAreaDB.GetMapId(uiMapId);
         WorldCoords = true;
+        convertedPath = Path;
     }
 
     /// <summary>
@@ -214,10 +219,12 @@ public sealed partial class PathSettings
         bool isDense = false)
     {
         Path = worldPath;
+        convertedPath = worldPath;
         WorldCoords = true;
         Generated = worldPath.Length > 0;
         RouteIsDense = isDense;
         UIMapId = uiMapId;
+        WorldMapId = worldMapAreaDB.GetMapId(uiMapId);
 
         Vector3[] mapPath = new Vector3[worldPath.Length];
         Array.Copy(worldPath, mapPath, worldPath.Length);
@@ -228,6 +235,7 @@ public sealed partial class PathSettings
 
     public bool CanRun()
     {
+        if (!IsOnRouteMap) return false;
         if (canRunTime == globalTime.Value)
             return canRun;
 
@@ -248,6 +256,7 @@ public sealed partial class PathSettings
 
     public bool CanRunSideActivity()
     {
+        if (!IsOnRouteMap) return false;
         if (canSideActivityTime == globalTime.Value)
             return canSideActivity;
 
@@ -265,7 +274,7 @@ public sealed partial class PathSettings
 
     public int GetDistanceXYFromPath()
     {
-        if (Path.Length == 0)
+        if (Path.Length == 0 || !IsOnRouteMap)
             return int.MaxValue;
 
         ReadOnlySpan<Vector3> path = Path;
@@ -312,6 +321,8 @@ public sealed partial class PathSettings
             return (int)distance;
         }
     }
+
+    private bool IsOnRouteMap => !WorldCoords || WorldMapId < 0 || playerReader.MapId == WorldMapId;
 
     #region Logging
 

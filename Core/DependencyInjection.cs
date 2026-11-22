@@ -252,7 +252,15 @@ public static class DependencyInjection
     public static IServiceCollection AddCoreConfiguration(
         this IServiceCollection s, ILogger log)
     {
-        s.AddSingleton<IAddonDataProvider>(x => GetAddonDataProvider(x.GetRequiredService<IServiceProvider>(), log));
+        // The configuration-only mode still exposes addon reader diagnostics.
+        // Register their database dependencies as well, just as normal mode does;
+        // otherwise ValidateOnBuild fails on machines where WoW/addon setup is not
+        // ready and the app falls back to this mode.
+        s.AddCoreReaderServices(log);
+        // AddCoreReaderServices normally reads from WowScreen. In configuration
+        // mode no addon frames may be configured yet, so live readers must see a
+        // correctly sized zero-filled provider instead of the screen's empty data.
+        s.AddSingleton<IAddonDataProvider>(_ => new NullAddonDataProvider(120));
         s.AddSingleton<IBotController, ConfigBotController>();
         s.AddSingleton<IAddonReader, ConfigAddonReader>();
         s.AddSingleton<IMailSettingsService, NullMailSettingsService>();
@@ -405,9 +413,17 @@ public static class DependencyInjection
         s.TryAddSingleton<Core.Decision.AIServiceStatus>();
         s.TryAddSingleton<InputBackendSettings>();
         s.AddSingleton<ManualResetEventSlim>(x => new(false));
-        s.AddSingleton<Wait>(x => new Wait(
-            x.GetRequiredService<AddonReader>(),
-            x.GetRequiredService<CancellationTokenSource>()));
+        s.AddSingleton<Wait>(x =>
+        {
+            IAddonReader addonReader = x.GetRequiredService<IAddonReader>();
+            CancellationTokenSource cancellation = x.GetRequiredService<CancellationTokenSource>();
+
+            // Normal mode has the game's frame clock. Configuration mode uses
+            // ConfigAddonReader, which signals DataReady instead.
+            return addonReader is AddonReader liveAddonReader
+                ? new Wait(liveAddonReader, cancellation)
+                : new Wait(addonReader.DataReady, cancellation);
+        });
 
         s.AddSingleton<StartupClientVersion>(x =>
         {
@@ -534,13 +550,12 @@ public static class DependencyInjection
 
         if (!FrameConfig.IsValid(rect, installVersion))
         {
-            // At this point the webpage never loads so fallback to configuration page
-            FrameConfig.Delete();
-
-            log.LogError("FrameConfig window rect is different then config!");
+            // A starting/minimized game can transiently report 0x0. Retain
+            // the calibration so a later startup can validate it again.
+            // Invalid calibration still cannot enable the live controller.
+            log.LogError("Frame calibration does not match the current window or addon version; entering configuration mode. Existing calibration retained.");
             log.LogError("FrameConfig {Rect}", rect);
             log.LogError("FrameConfig {InstallVersion}", installVersion);
-            log.LogError("FrameConfig {Config}", FrameConfig.Load());
 
             return false;
         }

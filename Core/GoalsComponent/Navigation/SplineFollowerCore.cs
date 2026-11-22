@@ -163,6 +163,7 @@ public sealed class SplineFollowerCore
     public SplineFollowerCore(SplineFollowerOptions settings)
     {
         this.settings = settings;
+        responseLatencyMs = Math.Clamp(settings.InputLatencyMs, 0, 500);
     }
 
     private Vector3[] path = Array.Empty<Vector3>();
@@ -185,6 +186,13 @@ public sealed class SplineFollowerCore
     private bool hasLast;
     private TurnState heldTurn;
     private TurnState heldTurnPrevInterval;
+    private float responseLatencyMs;
+    private bool awaitingTurnResponse;
+    private TurnState responseTurn;
+    private long responseStartedMs;
+    private float responseStartedFacing;
+    private long turnReleasedMs;
+    private bool hasReleasedTurn;
 
     private bool forward = true;
     private long forwardChangedTs;
@@ -194,6 +202,9 @@ public sealed class SplineFollowerCore
     private int endDistanceRisingTicks;
 
     public bool HasPath => path.Length >= 2;
+    internal float HeadingErrorRadians { get; private set; }
+    internal float TickIntervalMs => dtEstMs;
+    internal float ResponseLatencyMs => responseLatencyMs;
 
     public Vector3 PointAt(int index) => path[Math.Clamp(index, 0, path.Length - 1)];
 
@@ -234,6 +245,8 @@ public sealed class SplineFollowerCore
         hasLast = false;
         heldTurn = TurnState.None;
         heldTurnPrevInterval = TurnState.None;
+        awaitingTurnResponse = false;
+        hasReleasedTurn = false;
         forward = true;
         braking = false;
         lastEndDistance = float.MaxValue;
@@ -249,6 +262,7 @@ public sealed class SplineFollowerCore
         path = Array.Empty<Vector3>();
         heldTurn = TurnState.None;
         hasLast = false;
+        awaitingTurnResponse = false;
     }
 
     public SplineCommand Tick(in SplineSnapshot snap, float reachedDistance)
@@ -259,6 +273,24 @@ public sealed class SplineFollowerCore
         }
 
         int pathEnd = path.Length - 1;
+
+        // Input delivery plus captured-frame age is observable when a turn
+        // first becomes visible. Using only the configured input latency
+        // keeps turning on stale headings and then reverses past the target.
+        if (awaitingTurnResponse && !snap.Falling)
+        {
+            float direction = responseTurn == TurnState.Left ? 1f : -1f;
+            float progress = WrapPi(snap.Facing - responseStartedFacing) * direction;
+            float elapsed = snap.TimestampMs - responseStartedMs;
+            if (progress > 0.01f && progress < PI)
+            {
+                float observedLatency = Math.Clamp(elapsed - progress / omegaEst * 1000f,
+                    Math.Clamp(settings.InputLatencyMs, 0, 500), 500);
+                responseLatencyMs += 0.5f * (observedLatency - responseLatencyMs);
+                awaitingTurnResponse = false;
+            }
+            else if (elapsed > 1000) awaitingTurnResponse = false;
+        }
 
         // --- 1. Estimators -------------------------------------------------
         if (hasLast)
@@ -361,6 +393,20 @@ public sealed class SplineFollowerCore
                 (int)Ceiling(StuckTargetLookaheadYards / Max(spacing, MinSpacing))),
             pathEnd);
 
+        // Reject a displaced projection before it can consume the final arc
+        // or trigger the near-end orbit guard.
+        if (!snap.Falling)
+        {
+            float offPathLimit = snap.Indoors
+                ? settings.OffPathIndoor
+                : Max(settings.OffPathOutdoor, OffPathSpacingFactor * spacing);
+            if (offPath > offPathLimit)
+            {
+                heldTurn = TurnState.None;
+                return new SplineCommand(SplineStatus.OffPath, false, TurnState.None, consumed, offPath, stuckTargetIndex, false, false);
+            }
+        }
+
         // --- 3. Completion -------------------------------------------------
         // XY proximity alone is NOT arrival: a tower's end point sits directly
         // above its entrance, well inside the arrival radius in XY, before a
@@ -370,7 +416,8 @@ public sealed class SplineFollowerCore
         float endDistance = Vector2.Distance(snap.PosXY, path[pathEnd].AsVector2());
         bool nearEndByArc = s >= cum[pathEnd] - Max(reachedDistance, NearEndArcSpacingFactor * spacing);
 
-        if ((endDistance < reachedDistance && nearEndByArc) || s >= cum[pathEnd] - ArcCompletionEpsilon)
+        if ((endDistance < reachedDistance && nearEndByArc) ||
+            (s >= cum[pathEnd] - ArcCompletionEpsilon && endDistance <= Max(reachedDistance, ArcCompletionEpsilon)))
         {
             return new SplineCommand(SplineStatus.Completed, true, TurnState.None, consumed, offPath, stuckTargetIndex, false, false);
         }
@@ -393,20 +440,6 @@ public sealed class SplineFollowerCore
 
         lastEndDistance = endDistance;
 
-        // --- 4. Off-path ---------------------------------------------------
-        if (!snap.Falling)
-        {
-            float offPathLimit = snap.Indoors
-                ? settings.OffPathIndoor
-                : Max(settings.OffPathOutdoor, OffPathSpacingFactor * spacing);
-
-            if (offPath > offPathLimit)
-            {
-                heldTurn = TurnState.None;
-                return new SplineCommand(SplineStatus.OffPath, false, TurnState.None, consumed, offPath, stuckTargetIndex, false, false);
-            }
-        }
-
         // --- 5. Steering target & error ------------------------------------
         float tau = snap.Indoors ? settings.TauSteerIndoor : settings.TauSteerOutdoor;
         float minLook = snap.Indoors ? settings.LookAheadMinIndoor : settings.LookAheadMinOutdoor;
@@ -424,6 +457,7 @@ public sealed class SplineFollowerCore
         Vector2 target = PointAtArc(Min(s + lookahead, bendArc));
         float heading = WorldHeading(snap.PosXY, target);
         float error = WrapPi(heading - snap.Facing);
+        HeadingErrorRadians = error;
 
         // --- 6. Curvature brake (the generalized stop-and-turn) ------------
         // Total heading change the path demands over the next brake window,
@@ -466,21 +500,40 @@ public sealed class SplineFollowerCore
         float absError = Abs(error);
         TurnState desired = error > 0f ? TurnState.Left : TurnState.Right;
 
+        TurnState previousTurn = heldTurn;
+        bool delayedResponse = responseLatencyMs > 1.5f * dtEstMs;
         if (heldTurn != TurnState.None)
         {
             if (desired != heldTurn)
             {
-                heldTurn = absError > settings.DeadbandOn ? desired : TurnState.None;
+                // With delayed capture, let the observed turn catch up with
+                // the actual key state before issuing its opposite.
+                heldTurn = delayedResponse ? TurnState.None
+                    : absError > settings.DeadbandOn ? desired : TurnState.None;
             }
             else if (absError < settings.DeadbandOff
-                || absError / omegaEst * 1000f < (dtEstMs / PredictiveReleaseHalfTick) + settings.InputLatencyMs)
+                || absError / omegaEst * 1000f < (dtEstMs / PredictiveReleaseHalfTick) + responseLatencyMs)
             {
                 heldTurn = TurnState.None;
             }
         }
-        else if (absError > settings.DeadbandOn)
+        else if (absError > settings.DeadbandOn &&
+            (!delayedResponse || !hasReleasedTurn || snap.TimestampMs - turnReleasedMs >= Max(dtEstMs, responseLatencyMs)))
         {
             heldTurn = desired;
+        }
+
+        if (previousTurn != TurnState.None && heldTurn == TurnState.None)
+        {
+            turnReleasedMs = snap.TimestampMs;
+            hasReleasedTurn = true;
+        }
+        if (previousTurn == TurnState.None && heldTurn != TurnState.None && !awaitingTurnResponse)
+        {
+            awaitingTurnResponse = true;
+            responseTurn = heldTurn;
+            responseStartedMs = snap.TimestampMs;
+            responseStartedFacing = snap.Facing;
         }
 
         heldTurnPrevInterval = heldTurn;

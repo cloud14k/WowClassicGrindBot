@@ -14,6 +14,9 @@ namespace Core.Goals;
 public sealed partial class WalkToCorpseGoal : GoapGoal, IGoapEventListener, IRouteProvider, IDisposable
 {
     public override float Cost => 1f;
+    public bool Enabled { get; set; } = true;
+
+    public override bool CanRun() => Enabled;
 
     private readonly ILogger<WalkToCorpseGoal> logger;
     private readonly Wait wait;
@@ -27,6 +30,7 @@ public sealed partial class WalkToCorpseGoal : GoapGoal, IGoapEventListener, IRo
     private readonly AreaDB areaDB;
 
     private DateTime onEnterTime;
+    private bool routeReady;
 
     #region IRouteProvider
 
@@ -86,15 +90,29 @@ public sealed partial class WalkToCorpseGoal : GoapGoal, IGoapEventListener, IRo
     {
         if (e.GetType() == typeof(ResumeEvent))
         {
-            navigation.ResetStuckParameters();
+            if (routeReady) navigation.Resume();
+        }
+        else if (e.GetType() == typeof(PauseEvent))
+        {
+            navigation.Pause();
+        }
+        else if (e.GetType() == typeof(AbortEvent))
+        {
+            OnExit();
         }
     }
 
     public override void OnEnter()
     {
+        routeReady = false;
+        navigation.StopMovement();
+        navigation.Stop();
         playerReader.WorldPosZ = 0;
+        Log("Waiting for corpse coordinates; release spirit manually when ready.");
+    }
 
-        wait.While(AliveOrLoadingScreen);
+    private void InitializeRoute(Vector3 corpseLocation)
+    {
 
         (Creature npc, Vector3 worldPos)
             = areaDB.FindClosestCreatureByNpcFlag(NpcFlags.SpiritHealer, playerReader.WorldPos);
@@ -103,12 +121,12 @@ public sealed partial class WalkToCorpseGoal : GoapGoal, IGoapEventListener, IRo
 
         playerReader.WorldPosZ = worldPos.Z;
 
-        Vector3 corpseLocation = playerReader.CorpseMapPos;
         Log($"Corpse location is {corpseLocation}");
 
-        navigation.SetWayPoints([corpseLocation]);
+        navigation.SetMapWayPoints([corpseLocation]);
 
         onEnterTime = DateTime.UtcNow;
+        routeReady = true;
     }
 
     public override void OnExit()
@@ -119,6 +137,20 @@ public sealed partial class WalkToCorpseGoal : GoapGoal, IGoapEventListener, IRo
 
     public override void Update()
     {
+        // Corpse coordinates are unavailable before the user's manual spirit
+        // release. Yield each tick so this wait has no deadline and GOAP can
+        // observe resurrection, pause and stop normally.
+        if (!bits.Dead()) return;
+        if (!routeReady)
+        {
+            Vector3 corpseLocation = playerReader.CorpseMapPos;
+            if (corpseLocation == Vector3.Zero)
+            {
+                wait.Update();
+                return;
+            }
+            InitializeRoute(corpseLocation);
+        }
         if (!bits.CorpseInRange())
         {
             navigation.Update();
@@ -142,11 +174,6 @@ public sealed partial class WalkToCorpseGoal : GoapGoal, IGoapEventListener, IRo
             Log("Random jump");
             input.PressJump();
         }
-    }
-
-    private bool AliveOrLoadingScreen()
-    {
-        return bits.Dead() && playerReader.CorpseMapPos == Vector3.Zero;
     }
 
     private void Log(string text)

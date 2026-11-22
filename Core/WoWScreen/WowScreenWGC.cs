@@ -114,7 +114,6 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
     private SizeInt32 stagingTextureSize;
     private SizeInt32 latestFrameSize;
     private bool hasNewFrame;
-    private bool processingFrame;
 
     // IGpuTextureProvider -- Default-usage copy for GPU compute shader
     private ID3D11Texture2D? gpuTextureCopy;
@@ -246,12 +245,18 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
 
             using (frameLock.EnterScope())
             {
-                SizeInt32 contentSize = frame.ContentSize;
+                Texture2DDescription sourceDescription = frameTexture.Description;
+                // WGC can briefly advertise the restored window's new content
+                // size on a texture still allocated at the previous size.
+                SixLabors.ImageSharp.Size boundedSize = ScreenCaptureHelper.ClampContentSize(
+                    frame.ContentSize.Width, frame.ContentSize.Height, (int)sourceDescription.Width, (int)sourceDescription.Height);
+                SizeInt32 contentSize = new() { Width = boundedSize.Width, Height = boundedSize.Height };
+                if (contentSize.Width <= 0 || contentSize.Height <= 0) return;
 
                 // Recreate staging textures only when frame size changes
                 if (writeStagingTexture == null ||
-                    stagingTextureSize.Width != contentSize.Width ||
-                    stagingTextureSize.Height != contentSize.Height)
+                    stagingTextureSize.Width != (int)sourceDescription.Width ||
+                    stagingTextureSize.Height != (int)sourceDescription.Height)
                 {
                     writeStagingTexture?.Dispose();
                     readStagingTexture?.Dispose();
@@ -264,7 +269,7 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
 
                     writeStagingTexture = device.CreateTexture2D(desc);
                     readStagingTexture = device.CreateTexture2D(desc);
-                    stagingTextureSize = contentSize;
+                    stagingTextureSize = new() { Width = (int)sourceDescription.Width, Height = (int)sourceDescription.Height };
                 }
 
                 deviceContext.CopyResource(writeStagingTexture, frameTexture);
@@ -309,13 +314,10 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
                         frameTexture, 0, clientBox);
                 }
 
-                // Only swap if Update() isn't actively reading from readStagingTexture.
-                // If processingFrame is true, we just overwrote writeStagingTexture in place
-                // and the next Update() call will pick up the latest frame after swap.
-                if (!processingFrame)
-                {
-                    (writeStagingTexture, readStagingTexture) = (readStagingTexture, writeStagingTexture);
-                }
+                // Update holds the same lock until Unmap. Publish the texture
+                // and its dimensions together; resizing cannot dispose a
+                // texture while the consumer is reading it.
+                (writeStagingTexture, readStagingTexture) = (readStagingTexture, writeStagingTexture);
 
                 latestFrameSize = contentSize;
                 hasNewFrame = true;
@@ -434,27 +436,25 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
         GetRectangle(out Rectangle newRect);
 
         // Handle window resize
+        if (newRect != screenRect)
+            clientOffset = NativeMethods.GetClientAreaOffset(process.MainWindowHandle);
         if (newRect.Width != screenRect.Width || newRect.Height != screenRect.Height)
         {
             screenRect = newRect;
-            clientOffset = NativeMethods.GetClientAreaOffset(process.MainWindowHandle);
             ResizeScreenImage(screenRect.Width, screenRect.Height);
             RecreateFramePool();
         }
+        screenRect = newRect;
 
-        ID3D11Texture2D? frameToProcess;
-        SizeInt32 frameSize;
-
-        using (frameLock.EnterScope())
-        {
-            if (!hasNewFrame || readStagingTexture == null)
-                return;
-
-            processingFrame = true;
-            frameToProcess = readStagingTexture;
-            frameSize = latestFrameSize;
-            hasNewFrame = false;
-        }
+        // A pending write used to set hasNewFrame without swapping textures
+        // while processingFrame was true. The next Update then read the old
+        // texture with the new frame's size, losing the newest capture.
+        using var frameScope = frameLock.EnterScope();
+        if (!hasNewFrame || readStagingTexture == null)
+            return;
+        ID3D11Texture2D frameToProcess = readStagingTexture;
+        SizeInt32 frameSize = latestFrameSize;
+        hasNewFrame = false;
 
         try
         {
@@ -492,13 +492,6 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
             // dimensions do not match the image buffer. Drop that frame instead
             // of allowing the addon thread to terminate the bot process.
             logger.LogWarning(ex, "Skipping invalid WGC frame {Width}x{Height}", frameSize.Width, frameSize.Height);
-        }
-        finally
-        {
-            using (frameLock.EnterScope())
-            {
-                processingFrame = false;
-            }
         }
     }
 
@@ -668,8 +661,8 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
         ref readonly Bgra32 last = ref addonImage.DangerousGetPixelRowMemory(frames[^1].Y)
             .Span[frames[^1].X];
 
-        if (!loggedInvalidAddonSentinels &&
-            (!first.Equals(new Bgra32(0, 0, 0, 255)) || !last.Equals(addonLastColor)))
+        bool validSentinels = first.Equals(new Bgra32(0, 0, 0, 255)) && last.Equals(addonLastColor);
+        if (!loggedInvalidAddonSentinels && !validSentinels)
         {
             loggedInvalidAddonSentinels = true;
             StringBuilder candidates = new();
@@ -694,10 +687,16 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
             }
 
             logger.LogWarning(
-                "Addon sentinel mismatch: First=({FirstR},{FirstG},{FirstB},{FirstA}) Last=({LastR},{LastG},{LastB},{LastA}) Frames={FrameCount} ExpectedLastCandidatesTop20={Candidates} CandidateCount={CandidateCount}",
+                "Addon sentinel mismatch: First=({FirstR},{FirstG},{FirstB},{FirstA}) Last=({LastR},{LastG},{LastB},{LastA}) Frames={FrameCount} ExpectedLastCandidatesTop20={Candidates} CandidateCount={CandidateCount} ClientOffset={ClientOffset} Capture={CaptureWidth}x{CaptureHeight}",
                 first.R, first.G, first.B, first.A,
                 last.R, last.G, last.B, last.A,
-                frames.Length, candidates.ToString(), candidateCount);
+                frames.Length, candidates.ToString(), candidateCount, clientOffset, latestFrameSize.Width, latestFrameSize.Height);
+        }
+
+        if (loggedInvalidAddonSentinels && validSentinels)
+        {
+            loggedInvalidAddonSentinels = false;
+            logger.LogInformation("Addon sentinel validation recovered");
         }
 
         IAddonDataProvider.InternalUpdate(addonImage, frames, Data);

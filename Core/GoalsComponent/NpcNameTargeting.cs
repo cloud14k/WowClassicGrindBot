@@ -152,7 +152,8 @@ public sealed partial class NpcNameTargeting : IDisposable
     }
 
     [SkipLocalsInit]
-    public bool FindBy(ReadOnlySpan<CursorType> cursors, CancellationToken token, bool rightClick = false)
+    public bool FindBy(ReadOnlySpan<CursorType> cursors, CancellationToken token, bool rightClick = false,
+        Func<bool>? canInteract = null)
     {
         int c = locFindBy.Length;
         const int e = 3;
@@ -196,9 +197,14 @@ public sealed partial class NpcNameTargeting : IDisposable
 
                 input.SetCursorPos(p);
 
+                // A corpse transaction needs the identity under this cursor,
+                // not the previous frame's mouseover unit.
+                if (canInteract != null) wait.Update(token);
+
                 classifier.Classify(out CursorType cls, out _);
                 if (cursors.BinarySearch(cls, Comparer<CursorType>.Default) != -1)
                 {
+                    if (canInteract != null && !canInteract()) continue;
                     // InteractMouseOver depends on a configured game key binding.
                     // Corpse loot should still work when that binding is missing or
                     // stale, so allow loot callers to click the detected corpse

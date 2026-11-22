@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Threading;
 
 namespace Core;
 
@@ -29,6 +30,27 @@ public sealed class CastEventReader : IReader
     private readonly Dictionary<int, UI_ERROR> latestBySpellId = [];
 
     private int lastSeq;
+    private int latestSeq;
+    private int latestSpellId;
+    private int latestEvent;
+
+    public int Sequence => Volatile.Read(ref latestSeq);
+
+    /// <summary>
+    /// Returns true when a successful player cast event was published after the
+    /// supplied sequence. A zero expected spell ID accepts the first observed
+    /// event so an action can be confirmed before its ID has been learned.
+    /// </summary>
+    public bool HasSuccessfulEventSince(int sequence, int expectedSpellId)
+    {
+        int observedSeq = Volatile.Read(ref latestSeq);
+        if (observedSeq == 0 || observedSeq == sequence ||
+            Volatile.Read(ref latestEvent) != (int)UI_ERROR.CAST_SUCCESS)
+            return false;
+
+        int spellId = Volatile.Read(ref latestSpellId);
+        return expectedSpellId == 0 || spellId == expectedSpellId;
+    }
 
     public void Update(IAddonDataProvider reader)
     {
@@ -55,12 +77,18 @@ public sealed class CastEventReader : IReader
 
         UI_ERROR ev = MapEventCode(rawCode);
         latestBySpellId[spellId] = ev;
+        Volatile.Write(ref latestSpellId, spellId);
+        Volatile.Write(ref latestEvent, (int)ev);
+        Volatile.Write(ref latestSeq, seq);
     }
 
     public void Reset()
     {
         latestBySpellId.Clear();
         lastSeq = 0;
+        Volatile.Write(ref latestSeq, 0);
+        Volatile.Write(ref latestSpellId, 0);
+        Volatile.Write(ref latestEvent, (int)UI_ERROR.NONE);
     }
 
     /// <summary>

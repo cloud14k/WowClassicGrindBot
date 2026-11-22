@@ -60,11 +60,13 @@ public sealed class ActionBarCastTimeReader : IReader
         isItemData.AsSpan().Clear();
     }
 
-    public int Get(KeyAction keyAction) => castTimeData[keyAction.SlotIndex];
+    public int Get(KeyAction keyAction) => keyAction.UseActionBarReadings ? castTimeData[keyAction.SlotIndex] : 0;
 
-    public bool HasCastBar(KeyAction keyAction) => castTimeData[keyAction.SlotIndex] > 0;
+    public bool HasCastBar(KeyAction keyAction) => keyAction.UseActionBarReadings
+        ? Get(keyAction) > 0 : keyAction.HasCastBar;
 
-    public bool IsItem(KeyAction keyAction) => isItemData[keyAction.SlotIndex];
+    public bool IsItem(KeyAction keyAction) => keyAction.UseActionBarReadings
+        ? isItemData[keyAction.SlotIndex] : keyAction.Item;
 
     public int GetBySlotIndex(int slotIndex) =>
         (uint)slotIndex < (uint)castTimeData.Length ? castTimeData[slotIndex] : 0;

@@ -7,6 +7,8 @@ using Game;
 
 using Microsoft.Extensions.Logging.Abstractions;
 
+using SharedLib;
+
 using SixLabors.ImageSharp;
 
 using System;
@@ -161,7 +163,7 @@ internal static class Test_CombatRecovery
 
             ConfigurableInput input = Input = new(NullLogger<ConfigurableInput>.Instance,
                 processInput, Config, recorder);
-            Player = new(Provider, null, null, Bits, new SpellInRange(), null);
+            Player = new(Provider, null, null, Bits, new SpellInRange(), new Stance());
             CombatLog = new(Bits);
             Wait = new(frameReady, stopping);
             Finder = new(NullLogger<ThreatFinder>.Instance, input, Wait, Player, Bits, CombatLog);
@@ -218,6 +220,8 @@ internal static class Test_CombatRecovery
             return milliseconds;
         }
         public void PressFixed(int key, int milliseconds, CancellationToken token)
+            => PressRandom(key, milliseconds, token);
+        public int PressRandomWithModifier(int key, ModifierKey modifier, int milliseconds, CancellationToken token)
             => PressRandom(key, milliseconds, token);
         public void KeyDown(int key) { States.Add(((ConsoleKey)key, true)); }
         public void KeyUp(int key) { States.Add(((ConsoleKey)key, false)); }

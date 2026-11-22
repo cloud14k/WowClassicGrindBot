@@ -1,7 +1,12 @@
 using System;
+using System.Collections.Frozen;
+using System.Collections.Generic;
+using System.IO;
 using Core;
+using Core.Database;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using SharedLib;
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.PixelFormats;
 
@@ -33,8 +38,29 @@ internal static class Test_ProbeBarReader
         LayoutCalibration();
         RestrictedVitals();
         RestrictedMetadataQueues();
+        RestrictedCombatValues();
+        ForeverWorldReadinessAndNames();
         FrameError();
+        StaleAddonFrame();
+        StartupCalibrationAndCaptureSize();
         Console.WriteLine("Probe bar reader: PASS");
+    }
+
+    private static void StartupCalibrationAndCaptureSize()
+    {
+        Version version = new(1, 13, 6);
+        DataFrameConfig config = new(FrameConfigMeta.Version, version, new(0, 0, 2560, 1600),
+            DataFrameMeta.Empty, [new(0, 0, 0), new(1, 1, 0)]);
+        Check(!FrameConfig.IsValid(config, Rectangle.Empty, version), "A transient zero-size game window cannot validate calibration");
+        Check(FrameConfig.IsValid(config, new(50, 50, 2560, 1600), version),
+            "Retained calibration is valid again after the window returns at the same client size");
+        Check(!FrameConfig.IsValid(config, new(0, 0, 1920, 1080), version), "A real resolution change still requires calibration");
+        var clamp = typeof(WowScreenWGC).Assembly.GetType("Core.ScreenCaptureHelper")!
+            .GetMethod("ClampContentSize")!;
+        Size restored = (Size)clamp.Invoke(null, [2582, 1626, 2560, 1600])!;
+        Check(restored == new Size(2560, 1600), "Restored WGC content cannot exceed the actual texture allocation");
+        Size smaller = (Size)clamp.Invoke(null, [1920, 1080, 2560, 1600])!;
+        Check(smaller == new Size(1920, 1080), "A smaller WGC content rectangle excludes unused texture pixels");
     }
 
     private static void RestrictedMetadataQueues()
@@ -42,15 +68,19 @@ internal static class Test_ProbeBarReader
         using NullAddonDataProvider provider = new(119);
         using System.Threading.ManualResetEventSlim ready = new(true);
         TrackingReader combatReader = new();
-        using ServiceProvider services = new ServiceCollection().AddSingleton<IReader>(combatReader).BuildServiceProvider();
         SpellBookReader? previous = KeyReader.SpellBookReader;
         try
         {
             SpellBookReader spellbook = new(null!);
             KeyBindingsReader bindings = new(NullLogger<KeyBindingsReader>.Instance);
             ActionBarTextureReader textures = new(NullLogger<ActionBarTextureReader>.Instance);
-            AddonReader reader = new(NullLogger<AddonReader>.Instance, provider, null!, ready,
-                null!, null!, null!, spellbook, bindings, textures, new DataFrame[119], services);
+            AddonBits bits = new();
+            PlayerReader player = new(provider, null!, null!, bits, new SpellInRange(), null!);
+            using ServiceProvider services = new ServiceCollection()
+                .AddSingleton<IReader>(combatReader).AddSingleton<IReader>(spellbook)
+                .AddSingleton<IReader>(bindings).AddSingleton<IReader>(textures).BuildServiceProvider();
+            AddonReader reader = new(NullLogger<AddonReader>.Instance, provider, player, ready,
+                null!, new CombatLog(bits), null!, spellbook, bindings, textures, new DataFrame[119], services);
             provider.Data[46] = 10220;
             provider.Data[11] = 16777215;
             provider.Data[117] = AddonTicks.INIT_PHASE + 1;
@@ -65,6 +95,171 @@ internal static class Test_ProbeBarReader
             Check(combatReader.Updates == 0, "restricted frames do not update general combat readers");
         }
         finally { KeyReader.SpellBookReader = previous; }
+    }
+
+    private static void StaleAddonFrame()
+    {
+        using NullAddonDataProvider provider = new(119);
+        using System.Threading.ManualResetEventSlim ready = new(true);
+        using ServiceProvider services = new ServiceCollection().BuildServiceProvider();
+        AddonReader reader = new(NullLogger<AddonReader>.Instance, provider, null!, ready,
+            null!, null!, null!, null!, null!, null!, new DataFrame[119], services);
+        reader.GlobalTime.ForceUpdate(500);
+        reader.GlobalTime.UpdateTime();
+        provider.Data[117] = 500;
+        reader.BotReady.Set();
+        reader.Update();
+        Check(ready.IsSet && reader.BotReady.IsSet, "a duplicate frame inside the freshness window remains ready");
+        typeof(RecordInt).GetField("<LastChanged>k__BackingField",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(reader.GlobalTime, System.Diagnostics.Stopwatch.GetTimestamp() - 2 * System.Diagnostics.Stopwatch.Frequency);
+        reader.Update();
+        Check(!ready.IsSet && !reader.BotReady.IsSet, "stale unrestricted frames clear both readiness gates");
+    }
+
+    private sealed class FixedProbe : IProbeCapture
+    {
+        public ProbeObservation? ProbeObservation { get; set; } = new(0, 1, 1, 1f / 240f, 123);
+        public void ConfigureProbe(ProbeLayout? layout) { }
+    }
+
+    private static void RestrictedCombatValues()
+    {
+        using NullAddonDataProvider provider = new(119);
+        AddonBits bits = new();
+        FixedProbe probe = new();
+        PlayerReader player = new(provider, null!, null!, bits, new SpellInRange(), null!, probe);
+        provider.Data[46] = 10820;
+        provider.Data[100] = 1 << 21;
+        provider.Data[14] = 1000;
+        provider.Data[15] = 0xFFFFFF;
+        provider.Data[38] = 300;
+        provider.Data[39] = 0xFFFFFF;
+        provider.Data[8] = 1 << 17;
+        provider.Data[57] = 123;
+        provider.Data[18] = 1000;
+        provider.Data[19] = 0xFFFFFF;
+        bits.Update(provider);
+        Check(player.ManaCurrent() == 1000 && player.ManaPercent() == 100,
+            "The observed mana fraction is converted to points using the readable maximum");
+        Check(bits.Target_Alive(), "One visible target-health pixel cannot set the death flag");
+        probe.ProbeObservation = probe.ProbeObservation! with { Target = 0 };
+        bits.Update(provider);
+        Check(bits.Target_Alive(), "Even an empty visual bar cannot confirm death");
+        provider.Data[8] |= 1 << 1;
+        bits.Update(provider);
+        Check(bits.Target_Dead(), "The confirmed addon death flag is still honored");
+
+        var parser = new ExpressionParser(
+            new() { ["PetHealth%"] = player.PetHealthPercent, ["Mana"] = player.ManaCurrent },
+            FrozenDictionary<string, Func<bool>>.Empty,
+            FrozenDictionary<string, Func<ReadOnlySpan<char>, Requirement>>.Empty,
+            NullLogger.Instance, new HashSet<string> { "PetHealth%", "Mana" });
+        Requirement healPet = parser.Parse("PetHealth% < 40");
+        Check(parser.Parse("Mana >= 150").HasRequirement(), "A 150-mana spell passes at 1000 mana");
+        provider.Data[100] = 0;
+        Check(player.ManaCurrent() == -1 && player.ManaPercent() == -1 &&
+            !parser.Parse("Mana < 150").HasRequirement(), "A different resource leaves mana unknown");
+        provider.Data[46] = 10320; // Forever hunter: displayed primary power is mana.
+        Check(player.ManaCurrent() == 1000 && player.ManaPercent() == 100,
+            "A Forever hunter can use the displayed power probe when power type is restricted");
+        provider.Data[46] = 10820;
+        provider.Data[15] = 273;
+        Check(player.ManaCurrent() == 273, "Readable mana remains exact even when another resource is displayed");
+        Check(player.PetHealthPercent() == -1 && !player.PetAlive() && !healPet.HasRequirement() &&
+            !parser.Parse("!(PetHealth% >= 40)").HasRequirement() &&
+            parser.Parse("(PetHealth% < 40) || (Mana > 150)").HasRequirement(),
+            "Unavailable pet health stays unknown through comparisons and negation");
+        provider.Data[8] |= 1 << 6;
+        bits.Update(provider);
+        Check(player.PetAlive(), "Pet liveness comes from the addon pet flag when health is unavailable");
+        provider.Data[100] = 1 << 22;
+        provider.Data[39] = 37;
+        Check(player.PetHealth() == -1 && healPet.HasRequirement(), "Published pet percent supports healing without inventing health points");
+        provider.Data[100] = 0;
+        provider.Data[39] = 90;
+        Check(healPet.HasRequirement(), "Readable pet health still drives the profile rule");
+    }
+
+    private static void ForeverWorldReadinessAndNames()
+    {
+        DirectoryInfo fixture = Directory.CreateTempSubdirectory("forever-frame-");
+        try
+        {
+            DataConfig config = new() { Root = fixture.FullName, Exp = "forever" };
+            Directory.CreateDirectory(config.ExpDbc);
+            File.WriteAllText(Path.Join(config.ExpDbc, "creatures.json"), """[{"Entry":7,"Name":"Blacklisted mob"}]""");
+            File.WriteAllText(Path.Join(config.ExpDbc, "WorldMapArea.json"),
+                """[{"UIMapId":89,"MapID":1,"AreaID":5,"AreaName":"Test","Continent":"Kalimdor"}]""");
+            VerifyWorldReadinessAndNames(config);
+        }
+        finally { fixture.Delete(recursive: true); }
+    }
+
+    private static void VerifyWorldReadinessAndNames(DataConfig config)
+    {
+        using NullAddonDataProvider provider = new(119);
+        using System.Threading.ManualResetEventSlim ready = new(false);
+        var creatures = new CreatureDB(NullLogger<CreatureDB>.Instance, config);
+        var maps = new WorldMapAreaDB(config);
+        using var areas = new AreaDB(NullLogger.Instance, config, creatures, maps, null!);
+        AddonBits bits = new();
+        PlayerReader player = new(provider, maps, areas, bits, new SpellInRange(), null!);
+        CombatLog combat = new(bits);
+        Core.TextReader names = new(NullLogger<Core.TextReader>.Instance);
+        using ServiceProvider services = new ServiceCollection().AddSingleton<IReader>(player)
+            .AddSingleton<IReader>(bits).AddSingleton<IReader>(names).BuildServiceProvider();
+        AddonReader reader = new(NullLogger<AddonReader>.Instance, provider, player, ready,
+            creatures, combat, names, null!, null!, null!, new DataFrame[119], services, new FixedProbe());
+        provider.Data[4] = 89;
+        provider.Data[8] = (1 << 17) | (1 << 4);
+        provider.Data[11] = 0xFFFFFF;
+        provider.Data[46] = 10820;
+        provider.Data[56] = provider.Data[86] = 7;
+        provider.Data[57] = 123;
+        provider.Data[117] = 500;
+        reader.Update();
+        Check(!reader.CanRunBot, "Zero position with no validity flag does not enable restricted navigation");
+        Check(reader.TargetName == "Blacklisted mob" && reader.MouseOverName == reader.TargetName,
+            "NPC names resolve in restricted frames for both blacklist sources");
+        provider.Data[100] = 1 << 20;
+        provider.Data[117]++;
+        reader.Update();
+        Check(reader.CanRunBot, "An explicitly valid map origin enables navigation");
+        provider.Data[4] = 999;
+        provider.Data[1] = provider.Data[2] = 50000;
+        provider.Data[11] = 1;
+        provider.Data[117]++;
+        reader.Update();
+        Check(!reader.CanRunBot, "An unmapped UI map blocks navigation even on an unrestricted frame");
+        provider.Data[4] = 89;
+        provider.Data[100] = 0;
+        provider.Data[117]++;
+        reader.Update();
+        Check(reader.CanRunBot && reader.TargetName == "Blacklisted mob",
+            "A nonzero legacy position is accepted and the same NPC retains its name after recovery");
+        provider.Data[1] = provider.Data[2] = 0;
+        provider.Data[117]++;
+        reader.Update();
+        Check(!reader.CanRunBot, "An unrestricted missing position clears readiness again");
+
+        provider.Data[8] = (1 << 17) | (1 << 21);
+        provider.Data[56] = 0;
+        provider.Data[57] = 124;
+        provider.Data[98] = ('1' << 16) | ('2' << 8) | '4';
+        provider.Data[99] = (5 << 20) | (5 << 10);
+        provider.Data[117]++;
+        reader.Update();
+        provider.Data[98] = (':' << 16) | ('B' << 8);
+        provider.Data[99] += 3;
+        provider.Data[117]++;
+        reader.Update();
+        Check(reader.TargetName == "B", "An asynchronously received name resolves for the matching target");
+        provider.Data[57] = 125;
+        provider.Data[99] = 0;
+        provider.Data[117]++;
+        reader.Update();
+        Check(reader.TargetName == string.Empty, "An old target name cannot match a different target");
     }
 
     private sealed class TrackingReader : IReader

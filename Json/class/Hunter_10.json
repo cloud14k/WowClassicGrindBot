@@ -6,12 +6,15 @@
       {
         "Name": "Serpent Sting",
         "Key": "2",
+        "UseActionBarReadings": false,
+        "Cooldown": 2500,
         "BeforeCastStop": true,
         "AfterCastWaitCombat": true,
         "Requirements": [
           "HasRangedWeapon",
           "HasAmmo",
-          "!InMeleeRange"
+          "!InMeleeRange",
+          "!Serpent Sting"
         ]
       }
     ]
@@ -39,17 +42,6 @@
         ]
       },
       {
-        "Name": "Serpent Sting",
-        "Key": "2",
-        "BeforeCastStop": true,
-        "Requirements": [
-          "HasRangedWeapon",
-          "HasAmmo",
-          "!InMeleeRange",
-          "!Serpent Sting"
-        ]
-      },
-      {
         "Name": "Auto Shot",
         "Key": "3",
         "Item": true,
@@ -64,34 +56,44 @@
       {
         "Name": "Arcane Shot",
         "Key": "8",
+        "UseActionBarReadings": false,
         "Cooldown": 6000,
         "WhenUsable": true,
         "Requirements": [
           "HasRangedWeapon",
           "HasAmmo",
+          "!InMeleeRange"
+        ]
+      },
+      {
+        "Name": "Serpent Sting",
+        "Key": "2",
+        "UseActionBarReadings": false,
+        "Cooldown": 8000,
+        "BeforeCastStop": true,
+        "Requirements": [
+          "HasRangedWeapon",
+          "HasAmmo",
           "!InMeleeRange",
-          "!Rapid Fire",
-          "!Quick Shots",
-          "TargetHealth% > 60"
+          "!Serpent Sting"
         ]
       },
       {
         "Name": "Raptor Strike",
         "Key": "4",
+        "UseActionBarReadings": false,
+        "Cooldown": 6000,
         "WhenUsable": true,
         "AfterCastWaitSwing": true,
         "AfterCastStepBack": 1000,
         "Requirements": [
-          "MainHandSwing > -400",
-          "InMeleeRange",
-          "!AutoShot"
+          "InMeleeRange"
         ]
       },
       {
         "Name": "AutoAttack",
         "Requirements": [
-          "InMeleeRange",
-          "!AutoShot"
+          "InMeleeRange"
         ]
       }
     ]
@@ -101,6 +103,7 @@
       {
         "Name": "Aspect of the Hawk",
         "Key": "5",
+        "Cooldown": 5000,
         "Requirement": "!Aspect of the Hawk"
       },
       {
@@ -130,33 +133,14 @@
       {
         "Name": "Food",
         "Key": "6",
+        "Cooldown": 5000,
         "Requirement": "Health% < 40"
       },
       {
         "Name": "Drink",
         "Key": "7",
+        "Cooldown": 5000,
         "Requirement": "Mana% < 40"
-      }
-    ]
-  },
-  "NPC": {
-    "Sequence": [
-      {
-        "Name": "Repair",
-        "Key": "C",
-        "Requirement": "Durability% < 35",
-        "PathFilename": "5_Draenei_Vendor.json",
-        "Cost": 6
-      },
-      {
-        "Name": "Sell",
-        "Key": "C",
-        "Requirements": [
-          "BagFull",
-          "BagGreyItem"
-        ],
-        "PathFilename": "20_Westfall_Vendor.json",
-        "Cost": 6
       }
     ]
   }

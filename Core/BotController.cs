@@ -42,6 +42,7 @@ public sealed partial class BotController : IBotController, IDisposable
     private readonly AddonReader addonReader;
     private readonly AddonBits bits;
     private readonly PlayerReader playerReader;
+    private readonly Wait wait;
     private readonly IWowScreen screen;
     private readonly ActionBarSlotValidator slotValidator;
     private readonly ActionBarTextureReader textureReader;
@@ -54,6 +55,7 @@ public sealed partial class BotController : IBotController, IDisposable
     public bool IsBotActive => GoapAgent != null && GoapAgent.Active;
 
     private readonly Thread addonThread;
+    private readonly Thread playerInfoThread;
 
     private readonly Thread screenshotThread;
     private const int screenshotTickMs = 200;
@@ -70,6 +72,8 @@ public sealed partial class BotController : IBotController, IDisposable
 
     private IServiceScope? sessionScope;
     private ServiceProvider? sessionProvider;
+    private GoalFactory.TestModules? sessionTestModules;
+    private readonly object botControlSync = new();
 
     public event Action? ProfileLoaded;
     public event Action? StatusChanged;
@@ -111,6 +115,7 @@ public sealed partial class BotController : IBotController, IDisposable
 
         this.addonReader = addonReader;
         this.playerReader = playerReader;
+        this.wait = wait;
         this.bits = bits;
         this.slotValidator = slotValidator;
         this.textureReader = textureReader;
@@ -139,16 +144,11 @@ public sealed partial class BotController : IBotController, IDisposable
         addonThread.Priority = ThreadPriority.AboveNormal;
         addonThread.Start();
 
-        do
-        {
-            if (!wait.Update(5000))
-                logger.LogError("There is a problem, unable " +
-                    "to read the players UnitClass and UnitRace!");
-        } while (
-            !Enum.IsDefined<UnitClass>(playerReader.Class) ||
-            playerReader.Class == UnitClass.None);
-
-        LogPlayerInfo(logger, playerReader.Version, playerReader.Faction, playerReader.Race, playerReader.Class);
+        // Do not block singleton construction on addon identity data. The web UI
+        // resolves IBotController while serving its first page, so waiting here
+        // prevents both the configuration page and normal startup from loading.
+        playerInfoThread = new(PlayerInfoThread);
+        playerInfoThread.Start();
 
         screenshotThread = new(ScreenshotThread);
         screenshotThread.Start();
@@ -164,6 +164,31 @@ public sealed partial class BotController : IBotController, IDisposable
 
         // Subscribe to macro changes for deferred key resolution
         macroReader.MacroChanged += OnMacroChanged;
+    }
+
+    private void PlayerInfoThread()
+    {
+        try
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                if (Enum.IsDefined<UnitClass>(playerReader.Class) &&
+                    playerReader.Class != UnitClass.None)
+                {
+                    LogPlayerInfo(logger, playerReader.Version, playerReader.Faction,
+                        playerReader.Race, playerReader.Class);
+                    return;
+                }
+
+                if (!wait.Update(5000) && !cts.IsCancellationRequested)
+                    logger.LogError("There is a problem, unable " +
+                        "to read the players UnitClass and UnitRace!");
+            }
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            // Normal application shutdown while waiting for addon data.
+        }
     }
 
     private bool texturesValidated;
@@ -437,7 +462,8 @@ public sealed partial class BotController : IBotController, IDisposable
 
     public void ToggleBotStatus()
     {
-        SetBotActive(!IsBotActive);
+        lock (botControlSync)
+            SetBotActive(!IsBotActive);
     }
 
     private void OnGameBindingChanged(BindingID bindingId)
@@ -471,17 +497,34 @@ public sealed partial class BotController : IBotController, IDisposable
     /// <summary>Sets the agent state explicitly, avoiding stale UI state toggling the wrong direction.</summary>
     public void SetBotActive(bool active)
     {
-        if (GoapAgent == null)
-            return;
-
-        if (active && !addonReader.CanRunBot)
+        lock (botControlSync)
         {
-            logger.LogWarning("Cannot start bot: {Reason}.", addonReader.BotReadinessReason);
-            return;
-        }
+            GoapAgent? agent = GoapAgent;
+            if (agent == null)
+                return;
 
-        GoapAgent.Active = active;
-        StatusChanged?.Invoke();
+            if (active && !addonReader.CanRunBot)
+            {
+                logger.LogWarning("Cannot start bot: {Reason}.", addonReader.BotReadinessReason);
+                return;
+            }
+
+            if (active)
+            {
+                agent.Active = true;
+            }
+            else if (agent.Active)
+            {
+                // Stop ends this GOAP session completely. Rebuild it inactive so
+                // the next Start gets fresh goals and cannot resume a stuck action.
+                agent.Active = false;
+                ClassConfiguration? config = ClassConfig;
+                if (config != null)
+                    CreateSession(config, sessionTestModules);
+            }
+
+            StatusChanged?.Invoke();
+        }
     }
 
     /// <summary>Sets the current session's pause state and notifies UI subscribers.</summary>
@@ -500,21 +543,19 @@ public sealed partial class BotController : IBotController, IDisposable
 
     private bool InitialiseFromFile(string classFile, Dictionary<int, string> pathFiles, string? standalonePath = null)
     {
-        if (GoapAgent?.Active == true)
-            SetBotActive(false);
-
         long startTime = GetTimestamp();
         try
         {
             var tryLoadConfig = ReadClassConfiguration(classFile);
+            if (GoapAgent?.Active == true)
+                SetBotActive(false);
+
             if (!string.IsNullOrWhiteSpace(standalonePath))
                 tryLoadConfig.UseStandalonePath(standalonePath);
             tryLoadConfig.Initialise(serviceProvider, pathFiles);
 
             LogProfileLoaded(logger, classFile, tryLoadConfig.PathFilename);
             ClassConfig = tryLoadConfig;
-
-            ClassConfig.FileName = classFile;
 
             // Validate action bar slots against expected spells
             // (may be deferred if textures aren't ready yet)
@@ -558,6 +599,7 @@ public sealed partial class BotController : IBotController, IDisposable
         sessionProvider = null;
         GoapAgent = null;
         RouteInfo = null;
+        sessionTestModules = testModules;
 
         IServiceCollection s = new ServiceCollection();
 
@@ -609,7 +651,11 @@ public sealed partial class BotController : IBotController, IDisposable
     private ClassConfiguration ReadClassConfiguration(string classFile)
     {
         string filePath = Path.Join(dataConfig.Class, classFile);
-        return DeserializeObject<ClassConfiguration>(File.ReadAllText(filePath))!;
+        ClassConfiguration config = DeserializeObject<ClassConfiguration>(File.ReadAllText(filePath))
+            ?? throw new InvalidOperationException($"职业配置 {classFile} 为空。");
+        config.FileName = classFile;
+        config.ValidatePlayerClass(playerReader.Class);
+        return config;
     }
 
     public void Dispose()
@@ -707,10 +753,10 @@ public sealed partial class BotController : IBotController, IDisposable
             modules = modules with { WanderCenter = playerReader.WorldPos };
         }
 
+        ClassConfiguration config = ReadClassConfiguration(classFilename);
         if (GoapAgent?.Active == true)
             GoapAgent.Active = false;
 
-        ClassConfiguration config = ReadClassConfiguration(classFilename);
         config.Mode = Mode.Grind;
         config.Loot = modules.Loot || modules.Combat || modules.TargetCombat;
         if (modules.Wander || ((modules.Combat || modules.TargetCombat) && !modules.PathMove && !modules.Pull))
@@ -733,7 +779,6 @@ public sealed partial class BotController : IBotController, IDisposable
             config.PathsFilenames = [];
         }
         config.Initialise(serviceProvider, new Dictionary<int, string>());
-        config.FileName = classFilename;
         ClassConfig = config;
         SelectedClassFilename = classFilename;
         SelectedStandalonePath = routeFilename ?? string.Empty;

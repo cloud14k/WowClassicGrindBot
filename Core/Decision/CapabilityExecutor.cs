@@ -240,7 +240,7 @@ public sealed class CapabilityExecutor(
                     Vector3 point;
                     lock (safeSpots.MapLocations)
                         point = safeSpots.MapLocations.Peek();
-                    navigation.SetWayPoints([point]);
+                    navigation.SetMapWayPoints([point]);
                 }
                 navigation.Update(token);
                 heldAction = action;
@@ -261,7 +261,7 @@ public sealed class CapabilityExecutor(
                     return true;
                 }
                 if (heldAction != ActionIntent.ContinueRoute || !navigation.HasWaypoint())
-                    navigation.SetWayPoints(route.Route);
+                    navigation.SetMapWayPoints(route.Route);
                 navigation.Update(token);
                 heldAction = action;
                 return true;

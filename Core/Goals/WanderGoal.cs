@@ -160,17 +160,36 @@ public sealed class WanderGoal : GoapGoal, IGoapEventListener, IRouteProvider, I
     {
         navmesh = pather.GetQueryNavmeshForMap(mapId)
             ?? throw new InvalidOperationException(pather.DescribeMissingQueryNavmesh(mapId));
-        // The addon provides map X/Y but no player height. On a fresh session
-        // WorldPosZ is zero, so resolve the walkable surface before the tight
-        // snap and floor checks below.
-        if (center.Z == 0f && navmesh.TryGetHeight(center.X, center.Y, out float height))
-            center = new Vector3(center.X, center.Y, height);
+
+        // WorldPosZ is inferred by navigation and can be stale after a teleport
+        // that keeps the same UI map. Prefer it when it still snaps cleanly, but
+        // resolve the height from the current navmesh before rejecting the
+        // player's new position.
+        bool snappedOnMesh = navmesh.TryResolvePlayerPosition(center, bits.Indoors(), out Vector3 snapped, out long centerRef);
+        if (!snappedOnMesh)
+        {
+            Vector3 unknownHeight = new(center.X, center.Y, 0);
+            snappedOnMesh = navmesh.TryResolvePlayerPosition(unknownHeight, bits.Indoors(), out snapped, out centerRef);
+        }
+
+        if (!snappedOnMesh)
+        {
+            NavmeshCoords.GetTileIndex(center.X, center.Y, out int tileX, out int tileZ);
+            NavmeshRuntimeTileStatus tileStatus = navmesh.Tiles.GetTileStatus(tileX, tileZ);
+            throw new InvalidOperationException(
+                $"角色当前位置未能匹配到可行走导航网格（MapID {mapId}, UIMapID {player.UIMapId.Value}, " +
+                $"World=({center.X:F1},{center.Y:F1},{center.Z:F1}), tile=({tileX},{tileZ}), 状态={tileStatus}）。");
+        }
+
+        if (center.WorldDistanceXYTo(snapped) > 0.25f)
+            logger.LogDebug("Wander center snapped {Distance:F1} yd to the navmesh: {From} -> {To}",
+                center.WorldDistanceXYTo(snapped), center, snapped);
+        center = snapped;
+        if (player.MapId == mapId && player.WorldPos.WorldDistanceXYTo(center) <= 3f)
+            player.WorldPosZ = center.Z;
         connectivity = pather.BuildConnectivity(mapId,
             center.X - radius, center.Y - radius, center.X + radius, center.Y + radius)
             ?? throw new InvalidOperationException("漫游范围内没有可用的导航网格。");
-        if (!navmesh.TrySnapWalkable(center, out Vector3 snapped, out long centerRef) ||
-            center.WorldDistanceXYTo(snapped) > 5f)
-            throw new InvalidOperationException("角色当前位置不在可行走导航网格上。");
         centerComponent = connectivity.ComponentOf(centerRef);
         if (centerComponent < 0)
             throw new InvalidOperationException("无法确定角色所在的可行走区域。");
@@ -195,7 +214,7 @@ public sealed class WanderGoal : GoapGoal, IGoapEventListener, IRouteProvider, I
                 continue;
 
             destination = point;
-            navigation.SetWayPoints([point]);
+            navigation.SetWorldWayPoints([point]);
             logger.LogInformation("Wander destination {Destination}; center {Center}, radius {Radius} yd",
                 point, center, radius);
             return;
