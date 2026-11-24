@@ -937,7 +937,7 @@ The class configuration controls all aspects of bot behavior. Here's why each se
 | **Loot/Skin/Herb/Mine** | Controls what the bot does after killing mobs. Enable based on your character's professions. |
 | **UseMount** | Speeds up travel between grind spots. Disable if you don't have a mount or in areas where mounting is problematic. |
 | **PathFilename** | Defines where the bot walks. Without a path, the bot won't know where to go. |
-| **NPCMaxLevels_Above/Below** | Prevents attacking mobs that are too high (dangerous) or too low (no XP). |
+| **NPCMaxLevels_Above/Below** | When `CheckTargetLevels` is enabled, prevents attacking mobs outside the configured level range. |
 | **Blacklist** | Avoids specific mobs that cause problems (e.g., quest mobs, mobs with annoying abilities). |
 | **Pull/Combat/Flee** | The core combat rotation. Pull defines how to start fights, Combat is the main rotation, Flee is emergency escape. |
 | **NPC** | Defines vendor/repair routes. Essential for extended grinding sessions. |
@@ -967,8 +967,9 @@ The class configuration controls all aspects of bot behavior. Here's why each se
 | `"Paths"` | Array of [PathSettings](#pathsettings).<br>Either define this array or use the above properties | true | `[]` |
 | `"Seed"` | Pins the randomness of [generated routes](#generated-routes) so a session replays identically.<br>Unset draws a fresh seed per session and logs it. | true | `null` |
 | `"Mode"` | What kind of [behaviour](#modes) should the bot operate | true | `Mode.Grind` |
-| `"NPCMaxLevels_Above"` | Maximum allowed level above difference to the player | true | `1` |
-| `"NPCMaxLevels_Below"` | Maximum allowed level below difference to the player | true | `7` |
+| `"CheckTargetLevels"` | Enable target level difference filtering | true | `false` |
+| `"NPCMaxLevels_Above"` | Maximum allowed level above difference to the player when level filtering is enabled | true | `1` |
+| `"NPCMaxLevels_Below"` | Maximum allowed level below difference to the player when level filtering is enabled and experience filtering is disabled | true | `7` |
 | `"CheckTargetGivesExp"` | Only engage the target if it yields experience | true | `false` |
 | `"Blacklist"` | List of names or sub names which must be avoid engaging | true | `[""]` |
 | `"TargetMask"` | [`TargetMask`](#targetmask) — [UnitClassification](https://wowpedia.fandom.com/wiki/API_UnitClassification) types that allowed to engage with. | true | `"Normal, Trivial, Rare"` |

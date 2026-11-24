@@ -98,6 +98,7 @@ public sealed partial class GoapAgent : IDisposable
     private volatile bool active;
     private volatile bool paused;
     private volatile bool pausedForBotReadiness;
+    private long pauseRequestGeneration;
     public bool Paused => paused;
     public bool Active
     {
@@ -165,6 +166,7 @@ public sealed partial class GoapAgent : IDisposable
     /// <summary>Temporarily suspends the current session while retaining its state and statistics.</summary>
     public void Pause()
     {
+        Interlocked.Increment(ref pauseRequestGeneration);
         pausedForBotReadiness = false;
         PauseCore();
     }
@@ -437,6 +439,12 @@ public sealed partial class GoapAgent : IDisposable
                     logger.LogWarning(ex, "Navigation blocked; pausing session. Resume after repositioning or updating the route.");
                     Pause();
                 }
+                catch (TargetClearFailedException ex)
+                {
+                    logger.LogWarning(ex, "Target clear not confirmed; pausing session until the target clears or the session is resumed.");
+                    Pause();
+                    WaitForTargetClear(Interlocked.Read(ref pauseRequestGeneration));
+                }
             }
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
@@ -445,6 +453,23 @@ public sealed partial class GoapAgent : IDisposable
             logger.LogError(ex, "GOAP worker failed; stopping the session");
             try { Active = false; }
             catch (Exception stopError) { logger.LogError(stopError, "Failed to stop session after GOAP worker error"); }
+        }
+    }
+
+    private void WaitForTargetClear(long pauseGeneration)
+    {
+        while (active && paused && bits.Target() && !cts.IsCancellationRequested &&
+            Interlocked.Read(ref pauseRequestGeneration) == pauseGeneration)
+        {
+            controlWakeEvent.Wait(250, cts.Token);
+            controlWakeEvent.Reset();
+        }
+
+        if (active && paused && !cts.IsCancellationRequested && !bits.Target() &&
+            Interlocked.Read(ref pauseRequestGeneration) == pauseGeneration)
+        {
+            logger.LogInformation("Target cleared; automatically resuming session");
+            Resume();
         }
     }
 

@@ -19,6 +19,7 @@ public sealed partial class Blacklist<T> : IBlacklist where T : IBlacklistSource
 
     private readonly int above;
     private readonly int below;
+    private readonly bool checkTargetLevels;
     private readonly bool checkGivesExp;
     private readonly UnitClassification targetMask;
 
@@ -40,6 +41,7 @@ public sealed partial class Blacklist<T> : IBlacklist where T : IBlacklistSource
         this.logger = logger;
         this.above = classConfig.NPCMaxLevels_Above;
         this.below = classConfig.NPCMaxLevels_Below;
+        this.checkTargetLevels = classConfig.CheckTargetLevels;
 
         this.checkGivesExp = classConfig.CheckTargetGivesExp;
         this.targetMask = classConfig.TargetMask;
@@ -150,7 +152,7 @@ public sealed partial class Blacklist<T> : IBlacklist where T : IBlacklistSource
         }
 
 
-        if (source.Unit_Hostile() && source.UnitLevel > playerReader.Level.Value + above)
+        if (checkTargetLevels && source.Unit_Hostile() && source.UnitLevel > playerReader.Level.Value + above)
         {
             if (lastGuid != source.UnitGuid)
             {
@@ -177,7 +179,7 @@ public sealed partial class Blacklist<T> : IBlacklist where T : IBlacklistSource
                 return true;
             }
         }
-        else if (source.Unit_Hostile() && source.UnitLevel < playerReader.Level.Value - below)
+        else if (checkTargetLevels && source.Unit_Hostile() && source.UnitLevel < playerReader.Level.Value - below)
         {
             if (lastGuid != source.UnitGuid)
             {

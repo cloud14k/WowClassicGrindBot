@@ -108,7 +108,7 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         IBlacklist blacklist,
         IMountHandler mountHandler,
         CombatLog combatLog,
-        ApproachExecutor approachExecutor, bool selectedTargetOnly = false)
+        ApproachExecutor approachExecutor, bool selectedTargetOnly = true)
         : base(nameof(ApproachTargetGoal))
     {
         this.logger = logger;
@@ -204,7 +204,9 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
             if (timeoutAttempts > 0 && GetElapsedTime(lastTimeoutAttempt).TotalMilliseconds < 1000)
                 return;
             if (timeoutAttempts >= 3)
-                throw new InvalidOperationException("Approach timed out and the target could not be cleared.");
+                throw new TargetClearFailedException(
+                    $"Approach timed out; target clear not confirmed after {timeoutAttempts} attempts " +
+                    $"(targetGuid={playerReader.TargetGuid}, target={bits.Target()}, combat={bits.Combat()}).");
             timeoutAttempts++;
             lastTimeoutAttempt = GetTimestamp();
             logger.LogWarning("Approach timed out; stopping movement and clearing target");

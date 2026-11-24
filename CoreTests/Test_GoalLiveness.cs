@@ -27,6 +27,7 @@ internal static class Test_GoalLiveness
     {
         StandalonePathSelection();
         ProfileClassValidation();
+        TargetLevelFiltering();
         WaitDeadlines();
         ApproachRequiresSustainedInactivity();
         Test_ProbeBarReader.Run();
@@ -38,6 +39,7 @@ internal static class Test_GoalLiveness
         OtherPlayerKill();
         ApproachCombatTransition();
         ApproachRecoveryDeadline();
+        TargetClearAutoResume();
         RouteRecovery();
         InstantCastFeedback();
         RestrictedCastFeedback();
@@ -53,6 +55,49 @@ internal static class Test_GoalLiveness
         AssertThrows<InvalidOperationException>(() => profile.ValidatePlayerClass(UnitClass.Hunter),
             "A Rogue profile cannot be run on a Hunter");
         new ClassConfiguration().ValidatePlayerClass(UnitClass.Hunter);
+    }
+
+    private static void TargetLevelFiltering()
+    {
+        using Test_CombatRecovery.Fixture f = new();
+        f.Provider.Data[5] = 12;
+        f.Player.Level.Update(f.Provider);
+        TestBlacklistSource mob = new() { UnitLevel = 30 };
+        var blacklist = new Blacklist<TestBlacklistSource>(NullLogger<Blacklist<TestBlacklistSource>>.Instance,
+            mob, f.Player, f.CombatLog, f.Config);
+        Assert(!blacklist.Is(), "Target level differences are ignored by default");
+        mob.UnitLevel = 1;
+        Assert(!blacklist.Is(), "Low-level targets are also allowed by default");
+        f.Config.CheckTargetLevels = true;
+        blacklist = new Blacklist<TestBlacklistSource>(NullLogger<Blacklist<TestBlacklistSource>>.Instance,
+            mob, f.Player, f.CombatLog, f.Config);
+        Assert(blacklist.Is(), "Level filtering can be re-enabled for low-level targets");
+        mob.UnitLevel = 30;
+        Assert(blacklist.Is(), "Level filtering can be re-enabled for high-level targets");
+        f.Config.CheckTargetLevels = false;
+        f.Config.CheckTargetGivesExp = true;
+        mob.Trivial = true;
+        blacklist = new Blacklist<TestBlacklistSource>(NullLogger<Blacklist<TestBlacklistSource>>.Instance,
+            mob, f.Player, f.CombatLog, f.Config);
+        Assert(blacklist.Is(), "Experience filtering still applies independently of level filtering");
+    }
+
+    private sealed class TestBlacklistSource : IBlacklistSource
+    {
+        public int UnitGuid => 987;
+        public int UnitId => 123;
+        public string UnitName => "Test mob";
+        public int UnitLevel { get; set; }
+        public UnitClassification UnitClassification => UnitClassification.Normal;
+        public bool Trivial { get; set; }
+        public bool Exists() => true;
+        public bool UnitTarget_PlayerOrPet() => false;
+        public bool Unit_Player() => false;
+        public bool Unit_PlayerControlled() => false;
+        public bool Unit_Dead() => false;
+        public bool Unit_Tagged() => false;
+        public bool Unit_Hostile() => true;
+        public bool Unit_Trivial() => Trivial;
     }
 
     private static void StandalonePathSelection()
@@ -397,6 +442,8 @@ internal static class Test_GoalLiveness
         ApproachExecutor executor = new(f.Input, f.Wait, f.Bits, f.Player, new(f.Input, f.Player));
         ApproachTargetGoal goal = new(NullLogger<ApproachTargetGoal>.Instance,
             f.Input, f.Wait, f.Player, f.Bits, stop, null, new NoBlacklist(), new NoMount(), f.CombatLog, executor);
+        Assert((bool)Get(goal, "selectedTargetOnly"),
+            "Approach retains its selected target instead of probing with Tab");
         goal.OnEnter();
         Type probe = typeof(ApproachTargetGoal).GetNestedType("CloserTargetProbe", BindingFlags.NonPublic);
         Set(goal, "probe", Enum.Parse(probe, "Settling"));
@@ -418,8 +465,13 @@ internal static class Test_GoalLiveness
         Age(goal, "lastTimeoutAttempt", 2);
         goal.Update();
         Age(goal, "lastTimeoutAttempt", 2);
-        AssertThrows<InvalidOperationException>(goal.Update,
-            "Failed approach target clearing also has a finite retry limit");
+        AssertThrows<TargetClearFailedException>(goal.Update,
+            "Failed approach target clearing requests a recoverable pause");
+        f.SetTarget(0, false, false);
+        goal.Update();
+        goal.OnGoapEvent(new ResumeEvent());
+        Assert((int)Get(goal, "timeoutAttempts") == 0,
+            "A resumed approach resets its target-clear retry count");
     }
 
     private static void ApproachRequiresSustainedInactivity()
@@ -487,8 +539,42 @@ internal static class Test_GoalLiveness
         Age(goal, "lastClearAt", 2);
         goal.Update();
         Age(goal, "lastClearAt", 2);
-        AssertThrows<InvalidOperationException>(goal.Update,
-            "Failed approach-recovery clearing exits explicitly after retries");
+        AssertThrows<TargetClearFailedException>(goal.Update,
+            "Failed approach-recovery clearing requests a recoverable pause");
+        goal.OnGoapEvent(new ResumeEvent());
+        Assert((int)Get(goal, "clearAttempts") == 0,
+            "Resuming approach recovery resets its target-clear retry count");
+    }
+
+    private static void TargetClearAutoResume()
+    {
+        using Test_CombatRecovery.Fixture f = new();
+        using SharedLib.CancellationTokenSource<GoapAgent> session = new();
+        using ManualResetEventSlim wake = new(false);
+        using ManualResetEventSlim gate = new(false);
+        using CancellationTokenSource control = new();
+        GoapAgent agent = (GoapAgent)RuntimeHelpers.GetUninitializedObject(typeof(GoapAgent));
+        Set(agent, "bits", f.Bits);
+        Set(agent, "cts", session);
+        Set(agent, "logger", NullLogger<GoapAgent>.Instance);
+        Set(agent, "controlSync", new object());
+        Set(agent, "controlWakeEvent", wake);
+        Set(agent, "sessionPauseEvent", gate);
+        Set(agent, "controlInterrupt", control);
+        Set(agent, "active", true);
+        Set(agent, "paused", true);
+        f.SetTarget(987, true, false);
+
+        Task waiting = Task.Run(() => Invoke<object>(agent, "WaitForTargetClear", 0L));
+        Assert(!waiting.Wait(100), "Target-clear recovery stays paused while a target is still reported");
+        f.SetTarget(0, false, false);
+        Assert(waiting.Wait(2000) && !agent.Paused && gate.IsSet,
+            "Target-clear recovery resumes automatically when the target disappears");
+
+        Set(agent, "paused", true);
+        Set(agent, "pauseRequestGeneration", 1L);
+        Invoke<object>(agent, "WaitForTargetClear", 0L);
+        Assert(agent.Paused, "A later explicit pause prevents target-clear auto-resume");
     }
 
     private static void RouteRecovery()
@@ -651,13 +737,15 @@ internal static class Test_GoalLiveness
         Assert(f.Bits.CastFeedbackRestricted(), "The addon flag marks restricted cast feedback");
 
         KeyAction sting = new() { Name = "Serpent Sting", ConsoleKey = ConsoleKey.D2, SpellId = 1978 };
+        KeyAction pullSting = new() { Name = "Serpent Sting", ConsoleKey = ConsoleKey.D2, SpellId = 1978 };
         KeyAction autoShot = new() { Name = "Auto Shot", ConsoleKey = ConsoleKey.D3 };
-        foreach (KeyAction action in new[] { sting, autoShot })
+        foreach (KeyAction action in new[] { sting, pullSting, autoShot })
         {
             Set(action, "globalTime", new RecordInt(0));
             Set(action, "canRun", true);
         }
         f.Config.Combat.Sequence = [sting, autoShot];
+        f.Config.Pull.Sequence = [pullSting];
         f.Backend.OnPress = key =>
         {
             if (key == ConsoleKey.D3)
@@ -671,7 +759,7 @@ internal static class Test_GoalLiveness
         combat.OnEnter();
         combat.Update();
         Assert(f.Backend.Pressed.SequenceEqual([ConsoleKey.D2, ConsoleKey.D3]) &&
-            !sting.CanRun() && f.Bits.AutoShot(),
+            !sting.CanRun() && !pullSting.CanRun() && f.Bits.AutoShot(),
             "Unconfirmed Serpent Sting yields to Auto Shot and cannot preempt the next combat tick");
         Age(sting, "retryAfterTimestamp", 1);
         Assert(sting.CanRun(), "An unconfirmed combat action becomes eligible again after its delay");

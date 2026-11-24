@@ -15,6 +15,7 @@ public sealed class TargetFinder
     private readonly Wait wait;
 
     private DateTime lastActive;
+    private long searchDeferredUntil;
 
     public int ElapsedMs =>
         (int)(DateTime.UtcNow - lastActive).TotalMilliseconds;
@@ -39,8 +40,13 @@ public sealed class TargetFinder
     public bool Search(
         NpcNames target, Func<bool> validTarget, CancellationToken token)
     {
+        if (Environment.TickCount64 < Interlocked.Read(ref searchDeferredUntil))
+            return false;
         return LookForTarget(target, token) && validTarget();
     }
+
+    public void DeferSearchAfterRejectedTarget() =>
+        Interlocked.Exchange(ref searchDeferredUntil, Environment.TickCount64 + 1500);
 
     private bool LookForTarget(
         NpcNames target, CancellationToken token)

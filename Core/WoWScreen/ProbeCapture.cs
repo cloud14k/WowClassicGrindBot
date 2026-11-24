@@ -6,8 +6,8 @@ using SixLabors.ImageSharp.PixelFormats;
 
 namespace Core;
 
-/// <summary>Visual samples are unverified estimates, never decision inputs.</summary>
-public sealed record ProbeObservation(long CapturedAt, float? Health, float? Power, float? Target, int? TargetGuid = null);
+/// <summary>Fresh visual estimates from the calibrated probe bars.</summary>
+public sealed record ProbeObservation(long CapturedAt, float? Health, float? Power, float? Target, int? TargetGuid = null, float? Pet = null);
 
 public interface IProbeCapture
 {
@@ -31,6 +31,8 @@ public sealed class ProbeCapture
     private Calibration? lastCalibration;
     private int? targetGuid;
     private long targetSince;
+    private bool petPresent;
+    private long petSince;
     private long lastCapture;
     private long nextLayoutScan;
     private static readonly long LayoutScanIntervalTicks = Stopwatch.Frequency;
@@ -63,7 +65,9 @@ public sealed class ProbeCapture
         // at a low rate instead of returning unknown forever at stale coordinates.
         if (!MarkersMatch(image, active.Layout.Health) ||
             !MarkersMatch(image, active.Layout.Power) ||
-            !MarkersMatch(image, active.Layout.Target))
+            !MarkersMatch(image, active.Layout.Target) ||
+            (active.Layout.Pet != default && !MarkersMatch(image, active.Layout.Pet)) ||
+            (active.Layout.Pet == default && HasPetMarker(image, active.Layout)))
         {
             long scanNow = Stopwatch.GetTimestamp();
             if (scanNow >= nextLayoutScan)
@@ -76,6 +80,8 @@ public sealed class ProbeCapture
                 }
                 else
                 {
+                    petPresent = false;
+                    targetGuid = null;
                     Volatile.Write(ref observation, new Sample(active,
                         new ProbeObservation(scanNow, null, null, null)));
                     return;
@@ -83,6 +89,8 @@ public sealed class ProbeCapture
             }
             else
             {
+                petPresent = false;
+                targetGuid = null;
                 long retryNow = Stopwatch.GetTimestamp();
                 Volatile.Write(ref observation, new Sample(active,
                     new ProbeObservation(retryNow, null, null, null)));
@@ -94,6 +102,7 @@ public sealed class ProbeCapture
         {
             targetGuid = null;
             targetSince = 0;
+            petPresent = false;
             lastCapture = 0;
             lastCalibration = active;
         }
@@ -102,7 +111,10 @@ public sealed class ProbeCapture
         float? power = Read(image, current.Power, ProbeBarReader.BarColor.Power);
         long now = Stopwatch.GetTimestamp();
         if (lastCapture != 0 && Stopwatch.GetElapsedTime(lastCapture, now) >= TimeSpan.FromSeconds(1))
+        {
             targetGuid = null;
+            petPresent = false;
+        }
         lastCapture = now;
         int? identity = ReadTargetIdentity(image, frames);
         if (identity != targetGuid)
@@ -112,9 +124,31 @@ public sealed class ProbeCapture
         }
         float? target = identity.HasValue && Stopwatch.GetElapsedTime(targetSince, now) >= TimeSpan.FromMilliseconds(150)
             ? Read(image, current.Target, ProbeBarReader.BarColor.Target) : null;
+        bool hasPet = ReadPetPresence(image, frames);
+        if (hasPet != petPresent)
+        {
+            petPresent = hasPet;
+            petSince = now;
+        }
+        float? pet = hasPet && current.Pet != default &&
+            Stopwatch.GetElapsedTime(petSince, now) >= TimeSpan.FromMilliseconds(150)
+            ? Read(image, current.Pet, ProbeBarReader.BarColor.Health) : null;
         Volatile.Write(ref observation, new Sample(active,
-            new ProbeObservation(now, health, power, target, target.HasValue ? identity : null)));
+            new ProbeObservation(now, health, power, target, target.HasValue ? identity : null, pet)));
     }
+
+    private static bool HasPetMarker(Image<Bgra32> image, ProbeLayout layout)
+    {
+        Rectangle expected = new(layout.Target.X, layout.Target.Y + layout.Target.Y - layout.Power.Y,
+            layout.Target.Width, layout.Target.Height);
+        return MarkersMatch(image, expected);
+    }
+
+    private static bool ReadPetPresence(Image<Bgra32> image, ReadOnlySpan<DataFrame> frames) =>
+        frames.Length >= 119 && frames[0].Index == 0 && frames[8].Index == 8 && frames[^1].Index == 118 &&
+        ReadCell(image, frames[0], out int first) && first == 0 &&
+        ReadCell(image, frames[^1], out int last) && last == 2000001 &&
+        ReadCell(image, frames[8], out int bits) && (bits & (1 << 6)) != 0;
 
     private static int? ReadTargetIdentity(Image<Bgra32> image, ReadOnlySpan<DataFrame> frames)
     {

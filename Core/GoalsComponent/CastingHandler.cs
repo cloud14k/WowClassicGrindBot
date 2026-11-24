@@ -901,9 +901,23 @@ public sealed partial class CastingHandler
             return false;
 
         item.DelayUnconfirmedRetry(UNCONFIRMED_RETRY_DELAY_MS);
+        // Pull and combat can contain distinct KeyAction instances for the same
+        // spell. Carry the retry delay across that goal transition as well.
+        foreach (KeyAction action in classConfig.Pull.Sequence)
+            DelayMatchingAction(action, item);
+        foreach (KeyAction action in classConfig.Combat.Sequence)
+            DelayMatchingAction(action, item);
         if (Log && item.Log)
             LogUnconfirmedCast(logger, item.Name, result, UNCONFIRMED_RETRY_DELAY_MS);
         return true;
+    }
+
+    private static void DelayMatchingAction(KeyAction action, KeyAction attempted)
+    {
+        if (!ReferenceEquals(action, attempted) && !action.BaseAction &&
+            action.ConsoleKey == attempted.ConsoleKey &&
+            string.Equals(action.Name, attempted.Name, StringComparison.OrdinalIgnoreCase))
+            action.DelayUnconfirmedRetry(UNCONFIRMED_RETRY_DELAY_MS);
     }
 
     public bool WaitForGCD(KeyAction item, bool spellQueue, bool ignoreRemainCast, CancellationToken token)

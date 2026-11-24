@@ -34,7 +34,7 @@ function CreateFrame(kind)
   return f
 end
 function GetBuildInfo() return nil,nil,nil,16001 end
-function UnitExists(unit) return hasTarget end
+function UnitExists(unit) return unit == "pet" and hasPet or unit == "target" and hasTarget end
 function UnitHealth(unit) if failUnit == unit then error('simulated failure') end return 50 end
 function UnitHealthMax(unit) return 100 end
 function UnitPower(unit) return 50 end
@@ -42,13 +42,16 @@ function UnitPowerMax(unit) return 100 end
 SlashCmdList = {}
 UIParent = {}
 hasTarget = true
+hasPet = true
 ''')
 source = Path(__file__).resolve().parents[2] / "Addons" / "DataToColor" / "ForeverProbe.lua"
 lua.execute(source.read_text(encoding="utf-8"))
-lua.execute('frames[1].OnEvent(); assert(frames[2].shown and frames[3].shown and frames[4].shown)')
+lua.execute('frames[1].OnEvent(); assert(frames[2].shown and frames[3].shown and frames[4].shown and frames[5].shown)')
 lua.execute('failUnit="target"; frames[1].OnEvent(); assert(frames[2].shown and frames[3].shown and not frames[4].shown)')
 lua.execute('failUnit=nil; hasTarget=false; frames[1].OnEvent(); assert(not frames[4].shown)')
 lua.execute('failUnit="player"; frames[1].OnEvent(); assert(not frames[2].shown and frames[3].shown)')
+lua.execute('failUnit="pet"; frames[1].OnEvent(); assert(not frames[5].shown)')
+lua.execute('failUnit=nil; hasPet=false; frames[1].OnEvent(); assert(not frames[5].shown)')
 print("Forever probe visibility: PASS")
 
 # Exercise the real wrapper in isolation, including the sticky unknown flag.

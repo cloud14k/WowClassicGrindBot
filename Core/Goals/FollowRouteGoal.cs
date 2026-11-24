@@ -365,6 +365,7 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
                     (!bits.Target_Hostile() && !classConfig.TargetNeutral)))
                 {
                     Log("Blacklisted target found, clearing target");
+                    targetFinder.DeferSearchAfterRejectedTarget();
                     input.PressClearTarget();
                     wait.Update(sideActivityCts.Token);
                     continue; // Don't fall through - loop again to find a valid target

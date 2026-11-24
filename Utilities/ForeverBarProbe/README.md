@@ -1,9 +1,9 @@
 # Forever Bar Probe
 
-Display-only module of DataToColor for Forever interface 16001. It passes current
+Visual probe module of DataToColor for Forever interface 16001. It passes current
 health and power values directly to StatusBar, without inspecting secret values.
 Drag the dark panel by its background; `/fhprobe` toggles it. Target bar is hidden
-when there is no target. Bars are 240 UI units wide; actual physical pixels depend
+when there is no target. A fourth bar shows pet health when a pet exists. Bars are 240 UI units wide; actual physical pixels depend
 on UI scale. The panel resets to the upper-left corner, below the pixel strip, on reload.
 
 To measure a saved screenshot, install Pillow (`python -m pip install Pillow`)
@@ -38,7 +38,7 @@ requires a valid same-image addon frame and a stable observed target identifier
 for at least 150 ms before exposing the target bar. Switching or losing the
 target and an invalid frame clear the target observation on the next capture.
 The identifier is compressed and may collide, and a valid screen capture does
-not prove the bar has updated. These estimates are not decision inputs.
+not prove the bar has updated. Restricted player, resource, target and pet percentages can use these estimates as decision inputs. Pet estimates require a valid addon frame and a living pet flag; missing or stale observations remain unknown and cannot trigger healing.
 Current restricted-data failures can prevent the existing frame initialization
 from finishing; the visual observations do not resolve that problem.
 

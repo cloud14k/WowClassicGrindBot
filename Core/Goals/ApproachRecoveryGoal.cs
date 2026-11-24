@@ -12,7 +12,7 @@ namespace Core.Goals;
 /// Recovers the narrow GOAP gap where a live hostile target is in combat range
 /// but not in pull range, so neither ApproachTargetGoal nor PullTargetGoal runs.
 /// </summary>
-public sealed class ApproachRecoveryGoal : GoapGoal
+public sealed class ApproachRecoveryGoal : GoapGoal, IGoapEventListener
 {
     private const double STALL_TIMEOUT_MS = 2500;
     private const double LAST_RETRY_GRACE_MS = ApproachThrottle.STATIONARY_TARGET_REPEAT_MS;
@@ -117,6 +117,12 @@ public sealed class ApproachRecoveryGoal : GoapGoal
         return true;
     }
 
+    public void OnGoapEvent(GoapEventArgs e)
+    {
+        if (e is ResumeEvent)
+            ResetTracking();
+    }
+
     public override void Update()
     {
         if (trackedTargetGuid != playerReader.TargetGuid ||
@@ -134,7 +140,9 @@ public sealed class ApproachRecoveryGoal : GoapGoal
                 return;
 
             if (clearAttempts >= 3)
-                throw new InvalidOperationException("Approach recovery could not clear the stalled target.");
+                throw new TargetClearFailedException(
+                    $"Approach recovery could not confirm target clear after {clearAttempts} attempts " +
+                    $"(targetGuid={playerReader.TargetGuid}, target={bits.Target()}, combat={bits.Combat()}).");
             logger.LogWarning("[ApproachRecovery] max retries reached target={TargetGuid}; clearing target", trackedTargetGuid);
             clearAttempts++;
             lastClearAt = GetTimestamp();

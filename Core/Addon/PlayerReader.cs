@@ -160,6 +160,8 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
             int percent = reader.GetInt(39);
             return percent is >= 0 and <= 100 ? percent : -1;
         }
+        if (IsRestrictedCell(38) || IsRestrictedCell(39))
+            return bits.Pet() ? RestrictedPercent(reader.GetInt(39), reader.GetInt(38), probeCapture?.ProbeObservation?.Pet) ?? -1 : -1;
         int current = PetHealth(), maximum = PetMaxHealth();
         return current < 0 || maximum <= 0 ? -1 : (1 + current) * 100 / (1 + maximum);
     }

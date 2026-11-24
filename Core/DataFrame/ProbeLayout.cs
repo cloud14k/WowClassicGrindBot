@@ -6,8 +6,8 @@ using SixLabors.ImageSharp.PixelFormats;
 
 namespace Core;
 
-/// <summary>Pixel coordinates of the three bars calibrated during addon setup.</summary>
-public readonly record struct ProbeLayout(Rectangle Health, Rectangle Power, Rectangle Target)
+/// <summary>Pixel coordinates of the bars calibrated during addon setup.</summary>
+public readonly record struct ProbeLayout(Rectangle Health, Rectangle Power, Rectangle Target, Rectangle Pet = default)
 {
     private readonly record struct MarkerRow(int Y, int Left, int Right);
 
@@ -45,13 +45,16 @@ public readonly record struct ProbeLayout(Rectangle Health, Rectangle Power, Rec
             if (j - i >= 2) groups.Add(rows[(i + j - 1) / 2]);
             i = j;
         }
-        if (groups.Count != 3) return false;
+        if (groups.Count is not (3 or 4)) return false;
         MarkerRow a = groups[0], b = groups[1], c = groups[2];
         if (a.Left != b.Left || b.Left != c.Left || a.Right != b.Right || b.Right != c.Right ||
-            b.Y - a.Y < 10 || c.Y - b.Y < 10) return false;
+            b.Y - a.Y < 10 || c.Y - b.Y < 10 || Math.Abs((b.Y - a.Y) - (c.Y - b.Y)) > 3) return false;
+        MarkerRow? d = groups.Count == 4 ? groups[3] : null;
+        if (d is { } pet && (pet.Left != a.Left || pet.Right != a.Right || pet.Y - c.Y < 10 || Math.Abs((pet.Y - c.Y) - (c.Y - b.Y)) > 3)) return false;
         layout = new(new(a.Left, a.Y, a.Right - a.Left, 1),
                      new(b.Left, b.Y, b.Right - b.Left, 1),
-                     new(c.Left, c.Y, c.Right - c.Left, 1));
+                     new(c.Left, c.Y, c.Right - c.Left, 1),
+                     d is { } petRow ? new(petRow.Left, petRow.Y, petRow.Right - petRow.Left, 1) : default);
         return true;
     }
 }

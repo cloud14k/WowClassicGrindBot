@@ -173,6 +173,10 @@ internal static class Test_ProbeBarReader
         provider.Data[8] |= 1 << 6;
         bits.Update(provider);
         Check(player.PetAlive(), "Pet liveness comes from the addon pet flag when health is unavailable");
+        probe.ProbeObservation = probe.ProbeObservation! with { Pet = 0.37f };
+        Check(player.PetHealthPercent() == 37 && healPet.HasRequirement(), "Restricted pet health uses the visual bar for healing");
+        probe.ProbeObservation = probe.ProbeObservation! with { Pet = null };
+        Check(player.PetHealthPercent() == -1 && !healPet.HasRequirement(), "Missing pet observation stays unknown");
         provider.Data[100] = 1 << 22;
         provider.Data[39] = 37;
         Check(player.PetHealth() == -1 && healPet.HasRequirement(), "Published pet percent supports healing without inventing health points");
@@ -360,9 +364,42 @@ internal static class Test_ProbeBarReader
         Check(capture.Observation == null, "clearing calibration clears samples");
         image[24, layout.Health.Y] = new Bgra32(212, 18, 179);
         TargetIdentity(image, layout);
+        PetCapture(image, layout);
         for (int y = 60; y < 66; y++)
             for (int x = 125; x < 130; x++) image[x, y] = default;
         Check(!ProbeLayout.TryLocate(image, out _), "incomplete calibration rejected");
+    }
+
+    private static void PetCapture(Image<Bgra32> image, ProbeLayout oldLayout)
+    {
+        for (int row = 85; row < 91; row++)
+        {
+            for (int x = 20; x < 25; x++) image[x, row] = new Bgra32(212, 18, 179);
+            for (int x = 125; x < 130; x++) image[x, row] = new Bgra32(10, 212, 194);
+        }
+        Check(ProbeLayout.TryLocate(image, out ProbeLayout layout) && layout.Pet.Y > layout.Target.Y, "Pet bar is calibrated");
+        for (int x = layout.Pet.Left; x < layout.Pet.Right; x++)
+            image[x, layout.Pet.Y] = x < layout.Pet.Left + 30 ? new Bgra32(25, 230, 25) : new Bgra32(31, 31, 31);
+        DataFrame[] frames = new DataFrame[119];
+        for (int i = 0; i < frames.Length; i++) frames[i] = new(i, i, 0);
+        void Write(int cell, int value) => image[cell, 0] = new Bgra32((byte)(value >> 16), (byte)(value >> 8), (byte)value, 255);
+        Write(0, 0); Write(118, 2000001); Write(8, 1 << 6);
+        ProbeCapture capture = new();
+        capture.Configure(oldLayout);
+        capture.Update(image, frames);
+        Check(capture.Observation?.Pet == null, "Pet observation waits after appearance");
+        System.Threading.Thread.Sleep(175);
+        capture.Update(image, frames);
+        Check(capture.Observation?.Pet == 0.3f, "Old calibration discovers and reads pet bar");
+        Write(8, 0);
+        capture.Update(image, frames);
+        Check(capture.Observation?.Pet == null, "Pet disappearance clears observation");
+        Write(8, 1 << 6); Write(118, 0);
+        capture.Update(image, frames);
+        Check(capture.Observation?.Pet == null, "Invalid frame cannot establish pet presence");
+        Write(118, 2000001);
+        capture.Update(image, frames);
+        Check(capture.Observation?.Pet == null, "Pet reappearance must settle again");
     }
 
     private static void TargetIdentity(Image<Bgra32> image, ProbeLayout layout)

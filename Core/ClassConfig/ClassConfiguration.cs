@@ -104,6 +104,8 @@ public sealed partial class ClassConfiguration
 
     public BadZone WrongZone { get; } = new BadZone();
 
+    // Temporarily opt in to level filtering while level readings are investigated.
+    public bool CheckTargetLevels { get; set; }
     public int NPCMaxLevels_Above { get; set; } = 1;
     public int NPCMaxLevels_Below { get; set; } = 7;
     public UnitClassification TargetMask { get; set; } =
@@ -400,9 +402,9 @@ public sealed partial class ClassConfiguration
             GatherFindKeyConfig[i] = newAction;
         }
 
-        if (CheckTargetGivesExp)
+        if (CheckTargetGivesExp && CheckTargetLevels)
         {
-            logger.LogWarning("CheckTargetGivesExp is enabled. NPCMaxLevels_Above and NPCMaxLevels_Below ignored!");
+            logger.LogWarning("CheckTargetGivesExp is enabled. NPCMaxLevels_Below is ignored!");
         }
         if (KeyboardOnly)
         {

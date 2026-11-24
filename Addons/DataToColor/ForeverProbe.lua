@@ -4,7 +4,7 @@ if not interfaceVersion or interfaceVersion < 16000 or interfaceVersion >= 16100
 
 -- Read-only visual probe: restricted values are passed directly to StatusBar.
 local panel = CreateFrame("Frame", "ForeverBarProbeFrame", UIParent, "BackdropTemplate")
-panel:SetSize(370, 120)
+panel:SetSize(370, 149)
 -- Leave the top edge clear for the existing pixel strip.
 panel:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 12, -32)
 panel:SetFrameStrata("DIALOG")
@@ -47,6 +47,7 @@ end
 local health = MakeBar("Player HP", -29, 0.1, 0.9, 0.2)
 local power = MakeBar("Player power", -58, 0.1, 0.5, 1.0)
 local target, targetLabel = MakeBar("Target HP", -87, 1.0, 0.2, 0.15)
+local pet, petLabel = MakeBar("Pet HP", -116, 0.1, 0.9, 0.2)
 local lastError
 
 local function Apply(bar, unit, getter, maximum)
@@ -76,7 +77,17 @@ local function Update()
             targetLabel:SetText("No target")
         end
     end)
-    local err = not hpOk and hpError or not powerOk and powerError or not targetOk and targetError
+    pet:Hide()
+    local petOk, petError = pcall(function()
+        if UnitExists("pet") then
+            Apply(pet, "pet", UnitHealth, UnitHealthMax)
+            pet:Show()
+            petLabel:SetText("Pet HP")
+        else
+            petLabel:SetText("No pet")
+        end
+    end)
+    local err = not petOk and petError or not hpOk and hpError or not powerOk and powerError or not targetOk and targetError
     if err and err ~= lastError then
         lastError = err
         print("Forever Bar Probe: " .. tostring(err))
@@ -86,7 +97,7 @@ local function Update()
 end
 
 panel:SetScript("OnEvent", Update)
-for _, event in ipairs({"PLAYER_ENTERING_WORLD", "PLAYER_TARGET_CHANGED", "UNIT_HEALTH", "UNIT_MAXHEALTH", "UNIT_POWER_UPDATE", "UNIT_MAXPOWER", "UNIT_DISPLAYPOWER"}) do
+for _, event in ipairs({"PLAYER_ENTERING_WORLD", "PLAYER_TARGET_CHANGED", "UNIT_PET", "UNIT_HEALTH", "UNIT_MAXHEALTH", "UNIT_POWER_UPDATE", "UNIT_MAXPOWER", "UNIT_DISPLAYPOWER"}) do
     panel:RegisterEvent(event)
 end
 SLASH_FOREVERBARPROBE1 = "/fhprobe"
