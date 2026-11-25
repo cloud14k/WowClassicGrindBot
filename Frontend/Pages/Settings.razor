@@ -5,12 +5,25 @@
 @inject IServiceProvider Services
 @inject WowProcessInput wowInput
 @inject InputBackendSettings inputSettings
+@inject HealthAlarmSettings healthAlarmSettings
 @inject ILogger<Settings> Logger
 @implements IDisposable
 @using Core.Training
 @using Core.Decision
 @using Game
 @using HidShared
+
+<Card class="mt-2">
+    <CardHeader>血量报警</CardHeader>
+    <CardBody>
+        <label class="form-check-label">
+            <input type="checkbox" class="form-check-input me-2" @bind="healthAlarmEnabled" @bind:after="OnHealthAlarmChanged" />
+            启用人物和宠物血量声音报警
+        </label>
+        <div class="text-muted small mt-1">人物血量低于 50% 或宠物低于三分之一时响起；血量越低声音越急促，恢复后停止。声音由运行程序的电脑播放。</div>
+        @if (healthAlarmError is not null) { <div class="text-danger small">@healthAlarmError</div> }
+    </CardBody>
+</Card>
 
 <Card class="mt-2">
     <CardHeader>键鼠输入</CardHeader>
@@ -136,6 +149,8 @@
 
 @code {
     private int selectedRegion;
+    private bool healthAlarmEnabled;
+    private string? healthAlarmError;
     private string? detectedRegion;
     private TrainingCollectionSettings? trainingSettings;
     private bool trainingEnabled;
@@ -170,9 +185,20 @@
 
     protected override void OnInitialized()
     {
+        healthAlarmEnabled = healthAlarmSettings.Enabled;
         inputBackend = inputSettings.Backend;
         hidPort = inputSettings.Port;
         RefreshHidPorts();
+    }
+
+    private void OnHealthAlarmChanged()
+    {
+        try { healthAlarmSettings.SetEnabled(healthAlarmEnabled); healthAlarmError = null; }
+        catch (Exception ex)
+        {
+            healthAlarmEnabled = healthAlarmSettings.Enabled;
+            healthAlarmError = $"保存失败：{ex.Message}";
+        }
     }
 
     private bool BotHidConnected => wowInput.IsHidBackend && wowInput.IsHidConnected;

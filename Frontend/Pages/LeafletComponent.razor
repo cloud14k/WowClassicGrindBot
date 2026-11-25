@@ -133,6 +133,8 @@
     private Timer refreshTimer = new Timer();
     private Vector3 lastPos;
     private float lastDir;
+    private int mapUpdatePending;
+    private bool disposed;
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
@@ -165,7 +167,7 @@
 
         if (!refreshTimer.Enabled)
         {
-            refreshTimer.Interval = 100;
+            refreshTimer.Interval = 500;
             refreshTimer.Enabled = true;
 
             refreshTimer.Elapsed += OnTimerTick;
@@ -176,6 +178,7 @@
 
     public async ValueTask DisposeAsync()
     {
+        disposed = true;
         refreshTimer.Dispose();
 
         botController.ProfileLoaded -= OnProfileLoaded;
@@ -261,15 +264,25 @@
         await jsRuntime.InvokeVoidAsync("setPolyPath", "RouteToWaypoint", Serialize(routeToWayPoint, options));
     }
 
-    private void OnTimerTick(object? s, ElapsedEventArgs e)
+    private async void OnTimerTick(object? s, ElapsedEventArgs e)
     {
-        UpdateRouteToWaypoint().ConfigureAwait(false);
-
-        if (PlayerReader.WorldPos == lastPos && PlayerReader.Direction == lastDir) return;
-
-        UpdatePlayerPos().ConfigureAwait(false);
-
-        lastPos = PlayerReader.WorldPos;
-        lastDir = PlayerReader.Direction;
+        if (disposed || Interlocked.Exchange(ref mapUpdatePending, 1) != 0) return;
+        try
+        {
+            await InvokeAsync(async () =>
+            {
+                if (disposed) return;
+                await UpdateRouteToWaypoint();
+                if (disposed || (PlayerReader.WorldPos == lastPos && PlayerReader.Direction == lastDir)) return;
+                await UpdatePlayerPos();
+                lastPos = PlayerReader.WorldPos;
+                lastDir = PlayerReader.Direction;
+            });
+        }
+        catch (JSDisconnectedException) { }
+        catch (JSException) when (disposed) { }
+        catch (ObjectDisposedException) { }
+        catch (TaskCanceledException) { }
+        finally { Interlocked.Exchange(ref mapUpdatePending, 0); }
     }
 }

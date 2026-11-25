@@ -144,6 +144,7 @@
     public void Dispose()
     {
         botController.StatusChanged -= OnStatusChanged;
+        botController.ProfileLoaded -= OnStatusChanged;
     }
 
     private void OnStatusChanged()

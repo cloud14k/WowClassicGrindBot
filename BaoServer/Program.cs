@@ -119,6 +119,7 @@ public static class Program
         services.AddSingleton(new TrainingCollectionSettings(
             configuration.GetValue<bool>(TrainingCollectionSettings.ConfigurationKey),
             Path.Combine(contentRootPath, "appsettings.json")));
+        services.AddSingleton(new HealthAlarmSettings(Path.Combine(contentRootPath, "health-alarm.json")));
         services.AddSingleton(new Core.Decision.DecisionSettings(
             new Core.Decision.DecisionConfiguration
             {
@@ -140,6 +141,7 @@ public static class Program
         if (gameEnvironmentReady)
         {
             services.AddCoreNormal(log);
+            services.AddHostedService<HealthAlarmService>();
         }
         else
         {

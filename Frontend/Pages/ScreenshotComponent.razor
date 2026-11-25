@@ -4,6 +4,7 @@
 @using SixLabors.ImageSharp
 @using SixLabors.ImageSharp.PixelFormats
 @using SixLabors.ImageSharp.Formats.Jpeg
+@implements IDisposable
 
 <div class="card" @onclick="Toggle">
     @if (screen.EnablePostProcess)
@@ -17,6 +18,9 @@
 </div>
 
 @code {
+    private long lastRefresh;
+    private int refreshQueued;
+    private bool disposed;
 
     [Parameter]
     public bool Stretch { get; set; } = false;
@@ -31,6 +35,7 @@
 
     public void Dispose()
     {
+        disposed = true;
         screen.OnChanged -= this.ImageChanged;
     }
 
@@ -39,8 +44,16 @@
         screen.EnablePostProcess = !screen.EnablePostProcess;
     }
 
-    private async void ImageChanged()
+    private void ImageChanged()
     {
-        await base.InvokeAsync(StateHasChanged);
+        long now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref lastRefresh) < 500 ||
+            Interlocked.Exchange(ref refreshQueued, 1) != 0) return;
+        Interlocked.Exchange(ref lastRefresh, now);
+        _ = InvokeAsync(() =>
+        {
+            try { if (!disposed) StateHasChanged(); }
+            finally { Interlocked.Exchange(ref refreshQueued, 0); }
+        });
     }
 }

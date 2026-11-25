@@ -333,6 +333,7 @@ CoreTests/routegen-out/
 # Opt-in raw AI training sessions
 **/training-data/
 **/decision-settings.json
+**/health-alarm.json
 *.7z
 
 # Local offline-map experiments and their generated data

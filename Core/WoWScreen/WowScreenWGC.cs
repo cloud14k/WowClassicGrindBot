@@ -108,7 +108,7 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
     private bool deviceRemoved;
 
     // Double-buffer: WGC writes async, Update() reads
-    private readonly Lock frameLock = new();
+    private readonly object frameLock = new();
     private ID3D11Texture2D? writeStagingTexture;
     private ID3D11Texture2D? readStagingTexture;
     private SizeInt32 stagingTextureSize;
@@ -124,7 +124,7 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
 
     ID3D11Texture2D? IGpuTextureProvider.GetCapturedTexture()
     {
-        using (frameLock.EnterScope())
+        lock (frameLock)
         {
             return gpuTextureCopy;
         }
@@ -215,6 +215,13 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
 
     private int frameCount;
     private int successfulFrameCount;
+    private int processedFrameCount;
+    private int mapAttemptCount;
+    private int droppedFrameCount;
+    private long lastCallbackDiagnostic;
+    private long lastProcessedDiagnostic;
+    private long lastNoFrameDiagnostic;
+    private long lastDroppedFrameDiagnostic;
 
     private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
     {
@@ -243,7 +250,22 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
             using IDXGISurface dxgiSurface = new(dxgiSurfacePtr);
             using ID3D11Texture2D frameTexture = dxgiSurface.QueryInterface<ID3D11Texture2D>();
 
-            using (frameLock.EnterScope())
+            if (!Monitor.TryEnter(frameLock))
+            {
+                int dropped = Interlocked.Increment(ref droppedFrameCount);
+                long now = Environment.TickCount64;
+                long last = Interlocked.Read(ref lastDroppedFrameDiagnostic);
+                if (now - last >= 5000 &&
+                    Interlocked.CompareExchange(ref lastDroppedFrameDiagnostic, now, last) == last)
+                {
+                    logger.LogWarning(
+                        "WGC dropped frame while staging readback is active: callbacks={FrameCount}, dropped={DroppedFrameCount}",
+                        frameCount, dropped);
+                }
+                return;
+            }
+
+            try
             {
                 Texture2DDescription sourceDescription = frameTexture.Description;
                 // WGC can briefly advertise the restored window's new content
@@ -323,10 +345,26 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
                 hasNewFrame = true;
                 successfulFrameCount++;
             }
+            finally
+            {
+                Monitor.Exit(frameLock);
+            }
 
             if (successfulFrameCount == 1)
             {
                 LogFirstFrameCaptured(logger, latestFrameSize.Width, latestFrameSize.Height, dxgiSurfacePtr);
+            }
+            else
+            {
+                long now = Environment.TickCount64;
+                long last = Interlocked.Read(ref lastCallbackDiagnostic);
+                if (now - last >= 5000 &&
+                    Interlocked.CompareExchange(ref lastCallbackDiagnostic, now, last) == last)
+                {
+                    logger.LogInformation(
+                        "WGC frame stream active: callbacks={FrameCount}, successful={SuccessfulFrameCount}, size={Width}x{Height}",
+                        frameCount, successfulFrameCount, latestFrameSize.Width, latestFrameSize.Height);
+                }
             }
         }
         catch (Exception ex)
@@ -449,16 +487,38 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
         // A pending write used to set hasNewFrame without swapping textures
         // while processingFrame was true. The next Update then read the old
         // texture with the new frame's size, losing the newest capture.
-        using var frameScope = frameLock.EnterScope();
+        Monitor.Enter(frameLock);
+        try
+        {
         if (!hasNewFrame || readStagingTexture == null)
+        {
+            long now = Environment.TickCount64;
+            long last = Interlocked.Read(ref lastNoFrameDiagnostic);
+            if (now - last >= 5000 &&
+                Interlocked.CompareExchange(ref lastNoFrameDiagnostic, now, last) == last)
+            {
+                logger.LogWarning(
+                    "WGC waiting for frames: callbacks={FrameCount}, successful={SuccessfulFrameCount}, processed={ProcessedFrameCount}, hasNewFrame={HasNewFrame}",
+                    frameCount, successfulFrameCount, processedFrameCount, hasNewFrame);
+            }
             return;
+        }
         ID3D11Texture2D frameToProcess = readStagingTexture;
         SizeInt32 frameSize = latestFrameSize;
         hasNewFrame = false;
 
         try
         {
+            int mapAttempt = Interlocked.Increment(ref mapAttemptCount);
+            if (mapAttempt <= 5)
+            {
+                logger.LogInformation(
+                    "WGC staging Map starting: attempt={MapAttempt}, callbacks={FrameCount}, successful={SuccessfulFrameCount}, processed={ProcessedFrameCount}, size={Width}x{Height}",
+                    mapAttempt, frameCount, successfulFrameCount, processedFrameCount, frameSize.Width, frameSize.Height);
+            }
             MappedSubresource resource = deviceContext.Map(frameToProcess, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+            if (mapAttempt <= 5)
+                logger.LogInformation("WGC staging Map returned: attempt={MapAttempt}, rowPitch={RowPitch}", mapAttempt, resource.RowPitch);
             try
             {
                 int rowPitch = (int)resource.RowPitch;
@@ -476,10 +536,23 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
 
                 if (MinimapEnabled)
                     UpdateMinimapImage(fullFrame, rowPitch, frameSize);
+
+                processedFrameCount++;
+                long now = Environment.TickCount64;
+                long last = Interlocked.Read(ref lastProcessedDiagnostic);
+                if (now - last >= 5000 &&
+                    Interlocked.CompareExchange(ref lastProcessedDiagnostic, now, last) == last)
+                {
+                    logger.LogInformation(
+                        "WGC frame processing active: callbacks={FrameCount}, successful={SuccessfulFrameCount}, processed={ProcessedFrameCount}",
+                        frameCount, successfulFrameCount, processedFrameCount);
+                }
             }
             finally
             {
                 deviceContext.Unmap(frameToProcess, 0);
+                if (mapAttempt <= 5)
+                    logger.LogInformation("WGC staging Unmap completed: attempt={MapAttempt}", mapAttempt);
             }
         }
         catch (SharpGenException) when (CheckDeviceRemoved())
@@ -492,6 +565,11 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
             // dimensions do not match the image buffer. Drop that frame instead
             // of allowing the addon thread to terminate the bot process.
             logger.LogWarning(ex, "Skipping invalid WGC frame {Width}x{Height}", frameSize.Width, frameSize.Height);
+        }
+        }
+        finally
+        {
+            Monitor.Exit(frameLock);
         }
     }
 

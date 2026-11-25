@@ -93,6 +93,11 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
         ? RestrictedPercent(reader.GetInt(11), reader.GetInt(10), probeCapture?.ProbeObservation?.Health) ?? 0
         : (1 + reader.GetInt(11)) * 100 / (1 + reader.GetInt(10));
 
+    // Unlike HealthPercent, an unavailable reading must not look like death to an alarm.
+    public double? AlarmHealthPercent() => IsRestrictedCell(10) || IsRestrictedCell(11)
+        ? RestrictedPercent(reader.GetInt(11), reader.GetInt(10), probeCapture?.ProbeObservation?.Health)
+        : reader.GetInt(10) > 0 ? Math.Clamp(reader.GetInt(11) * 100.0 / reader.GetInt(10), 0, 100) : null;
+
     public int PTMax() => ReadAmount(12);
     public int PTCurrent() => IsRestrictedCell(13)
         ? EstimatePower(PTMax(), probeCapture?.ProbeObservation?.Power) : reader.GetInt(13);
