@@ -24,7 +24,11 @@ internal sealed class NullProbeCapture : IProbeCapture
 
 public sealed class ProbeCapture
 {
-    private sealed record Calibration(ProbeLayout Layout);
+    private sealed class Calibration(ProbeLayout? layout)
+    {
+        public ProbeLayout? Layout { get; } = layout;
+        public long NextLayoutScan { get; set; }
+    }
     private sealed record Sample(Calibration Calibration, ProbeObservation Observation);
     private Calibration? calibration;
     private Sample? observation;
@@ -34,7 +38,6 @@ public sealed class ProbeCapture
     private bool petPresent;
     private long petSince;
     private long lastCapture;
-    private long nextLayoutScan;
     private static readonly long LayoutScanIntervalTicks = Stopwatch.Frequency;
     public bool Enabled => Volatile.Read(ref calibration) != null;
     public ProbeObservation? Observation
@@ -48,11 +51,9 @@ public sealed class ProbeCapture
         }
     }
 
-    public void Configure(ProbeLayout? value)
+    public void Configure(ProbeLayout? value, bool discover = false)
     {
-        Volatile.Write(ref calibration, value is { } layout ? new Calibration(layout) : null);
-        Volatile.Write(ref observation, null);
-        nextLayoutScan = 0;
+        Volatile.Write(ref calibration, value.HasValue || discover ? new Calibration(value) : null);
     }
 
     public void Update(Image<Bgra32> image, ReadOnlySpan<DataFrame> frames)
@@ -60,42 +61,35 @@ public sealed class ProbeCapture
         Calibration? active = Volatile.Read(ref calibration);
         if (active == null) return;
 
-        // The probe panel is deliberately draggable. FrameConfig stores its setup
-        // position, so detect a move from the colored edge markers and recalibrate
-        // at a low rate instead of returning unknown forever at stale coordinates.
-        if (!MarkersMatch(image, active.Layout.Health) ||
-            !MarkersMatch(image, active.Layout.Power) ||
-            !MarkersMatch(image, active.Layout.Target) ||
-            (active.Layout.Pet != default && !MarkersMatch(image, active.Layout.Pet)) ||
-            (active.Layout.Pet == default && HasPetMarker(image, active.Layout)))
+        long now = Stopwatch.GetTimestamp();
+        ProbeLayout current = active.Layout.GetValueOrDefault();
+        float? health = Read(image, current.Health, ProbeBarReader.BarColor.Health);
+        float? power = Read(image, current.Power, ProbeBarReader.BarColor.Power);
+
+        // Only player bars can trigger a layout search. Hidden or obstructed
+        // target and pet bars must never discard valid player readings.
+        if ((!health.HasValue || !power.HasValue) && now >= active.NextLayoutScan)
         {
-            long scanNow = Stopwatch.GetTimestamp();
-            if (scanNow >= nextLayoutScan)
+            active.NextLayoutScan = now + LayoutScanIntervalTicks;
+            if (ProbeLayout.TryRelocate(image, active.Layout, out ProbeLayout moved))
             {
-                nextLayoutScan = scanNow + LayoutScanIntervalTicks;
-                if (ProbeLayout.TryLocate(image, out ProbeLayout movedLayout))
-                {
-                    active = new Calibration(movedLayout);
-                    Volatile.Write(ref calibration, active);
-                }
-                else
-                {
-                    petPresent = false;
-                    targetGuid = null;
-                    Volatile.Write(ref observation, new Sample(active,
-                        new ProbeObservation(scanNow, null, null, null)));
+                Calibration replacement = new(moved) { NextLayoutScan = active.NextLayoutScan };
+                // Do not overwrite a new configuration applied while scanning.
+                if (!ReferenceEquals(Interlocked.CompareExchange(ref calibration, replacement, active), active))
                     return;
-                }
+                active = replacement;
+                current = moved;
+                health = Read(image, current.Health, ProbeBarReader.BarColor.Health);
+                power = Read(image, current.Power, ProbeBarReader.BarColor.Power);
             }
-            else
-            {
-                petPresent = false;
-                targetGuid = null;
-                long retryNow = Stopwatch.GetTimestamp();
-                Volatile.Write(ref observation, new Sample(active,
-                    new ProbeObservation(retryNow, null, null, null)));
-                return;
-            }
+        }
+
+        if (!health.HasValue || !power.HasValue)
+        {
+            petPresent = false;
+            targetGuid = null;
+            Volatile.Write(ref observation, new Sample(active, new ProbeObservation(now, health, power, null)));
+            return;
         }
 
         if (!ReferenceEquals(active, lastCalibration))
@@ -106,10 +100,6 @@ public sealed class ProbeCapture
             lastCapture = 0;
             lastCalibration = active;
         }
-        ProbeLayout current = active.Layout;
-        float? health = Read(image, current.Health, ProbeBarReader.BarColor.Health);
-        float? power = Read(image, current.Power, ProbeBarReader.BarColor.Power);
-        long now = Stopwatch.GetTimestamp();
         if (lastCapture != 0 && Stopwatch.GetElapsedTime(lastCapture, now) >= TimeSpan.FromSeconds(1))
         {
             targetGuid = null;
@@ -122,26 +112,38 @@ public sealed class ProbeCapture
             targetGuid = identity;
             targetSince = now;
         }
+        int spacing = current.Power.Y - current.Health.Y;
         float? target = identity.HasValue && Stopwatch.GetElapsedTime(targetSince, now) >= TimeSpan.FromMilliseconds(150)
-            ? Read(image, current.Target, ProbeBarReader.BarColor.Target) : null;
+            ? ReadOptional(image, current, current.Target, 1, spacing, ProbeBarReader.BarColor.Target) : null;
         bool hasPet = ReadPetPresence(image, frames);
         if (hasPet != petPresent)
         {
             petPresent = hasPet;
             petSince = now;
         }
-        float? pet = hasPet && current.Pet != default &&
-            Stopwatch.GetElapsedTime(petSince, now) >= TimeSpan.FromMilliseconds(150)
-            ? Read(image, current.Pet, ProbeBarReader.BarColor.Health) : null;
+        float? pet = hasPet && Stopwatch.GetElapsedTime(petSince, now) >= TimeSpan.FromMilliseconds(150)
+            ? ReadOptional(image, current, current.Pet, 2, spacing, ProbeBarReader.BarColor.Health) : null;
         Volatile.Write(ref observation, new Sample(active,
             new ProbeObservation(now, health, power, target, target.HasValue ? identity : null, pet)));
     }
 
-    private static bool HasPetMarker(Image<Bgra32> image, ProbeLayout layout)
+    private static float? ReadOptional(Image<Bgra32> image, ProbeLayout layout, Rectangle calibrated,
+        int rowsAfterPower, int spacing, ProbeBarReader.BarColor color)
     {
-        Rectangle expected = new(layout.Target.X, layout.Target.Y + layout.Target.Y - layout.Power.Y,
-            layout.Target.Width, layout.Target.Height);
-        return MarkersMatch(image, expected);
+        if (calibrated != default)
+            return Read(image, calibrated, color);
+
+        int expectedY = layout.Power.Y + rowsAfterPower * spacing;
+        int tolerance = rowsAfterPower * ProbeLayout.RowTolerance;
+        for (int offset = 0; offset <= tolerance; offset++)
+        {
+            float? value = Read(image, new(layout.Power.X, expectedY - offset, layout.Power.Width, 1), color);
+            if (value.HasValue) return value;
+            if (offset == 0) continue;
+            value = Read(image, new(layout.Power.X, expectedY + offset, layout.Power.Width, 1), color);
+            if (value.HasValue) return value;
+        }
+        return null;
     }
 
     private static bool ReadPetPresence(Image<Bgra32> image, ReadOnlySpan<DataFrame> frames) =>
@@ -179,10 +181,9 @@ public sealed class ProbeCapture
 
     private static bool MarkersMatch(Image<Bgra32> image, Rectangle rect)
     {
-        if (rect.X < 1 || rect.Right >= image.Width || rect.Y < 0 || rect.Y >= image.Height)
+        if (rect.Width < 2 || rect.X < 1 || rect.Right >= image.Width || rect.Y < 0 || rect.Y >= image.Height)
             return false;
         Bgra32 left = image[rect.X - 1, rect.Y], right = image[rect.Right, rect.Y];
-        return left.R > 180 && left.G < 60 && left.B > 130 &&
-               right.R < 60 && right.G > 180 && right.B > 150;
+        return ProbeLayout.IsLeftMarker(left) && ProbeLayout.IsRightMarker(right);
     }
 }

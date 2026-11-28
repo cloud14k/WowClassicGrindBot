@@ -35,7 +35,8 @@ public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureP
 {
     private readonly ProbeCapture probeCapture = new();
     public ProbeObservation? ProbeObservation => probeCapture.Observation;
-    public void ConfigureProbe(ProbeLayout? layout) => probeCapture.Configure(layout);
+    public void ConfigureProbe(ProbeLayout? layout) =>
+        probeCapture.Configure(layout, StartupClientVersion.IsForeverProduct(process.ClientProduct));
     private readonly ILogger<WowScreenDXGI> logger;
     private readonly WowProcess process;
     private const int Bgra32Size = ScreenCaptureHelper.Bgra32Size;
@@ -230,8 +231,8 @@ public sealed class WowScreenDXGI : IWowScreen, IAddonDataProvider, IGpuTextureP
 
     public void InitFrames(DataFrame[] frames)
     {
-        try { probeCapture.Configure(FrameConfig.Exists() ? FrameConfig.Load().Probe : null); }
-        catch { probeCapture.Configure(null); }
+        try { ConfigureProbe(FrameConfig.Exists() ? FrameConfig.Load().Probe : null); }
+        catch { ConfigureProbe(null); }
         this.frames = frames;
         Data = new int[frames.Length];
 

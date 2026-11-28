@@ -49,7 +49,8 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
 {
     private readonly ProbeCapture probeCapture = new();
     public ProbeObservation? ProbeObservation => probeCapture.Observation;
-    public void ConfigureProbe(ProbeLayout? layout) => probeCapture.Configure(layout);
+    public void ConfigureProbe(ProbeLayout? layout) =>
+        probeCapture.Configure(layout, StartupClientVersion.IsForeverProduct(process.ClientProduct));
     private static readonly Bgra32 addonLastColor = new(30, 132, 129, 255);
 
     private readonly ILogger<WowScreenWGC> logger;
@@ -444,8 +445,8 @@ public sealed partial class WowScreenWGC : IWowScreen, IAddonDataProvider, IGpuT
 
     public void InitFrames(DataFrame[] frames)
     {
-        try { probeCapture.Configure(FrameConfig.Exists() ? FrameConfig.Load().Probe : null); }
-        catch { probeCapture.Configure(null); }
+        try { ConfigureProbe(FrameConfig.Exists() ? FrameConfig.Load().Probe : null); }
+        catch { ConfigureProbe(null); }
         this.frames = frames;
         Data = new int[frames.Length];
         loggedInvalidAddonSentinels = false;
