@@ -563,6 +563,12 @@ public sealed partial class GoapAgent : IDisposable
                         }
 
                         newGoal.Update();
+                        if (newGoal is ParallelGoal parallelGoal &&
+                            AvailableGoals.OfType<WaitForHealthGoal>().FirstOrDefault() is { } healthWait)
+                        {
+                            var (food, drink) = parallelGoal.TakeRecoveryActions();
+                            healthWait.RecordActions(food, drink);
+                        }
                     }
                     else if (!wasEmpty)
                     {
@@ -613,6 +619,18 @@ public sealed partial class GoapAgent : IDisposable
     private GoapGoal? NextGoal()
     {
         UpdateWorldState();
+
+        if (WorldState[1 << (int)GoapKey.incombat] || WorldState[1 << (int)GoapKey.isdead])
+            AvailableGoals.OfType<WaitForHealthGoal>().FirstOrDefault()?.ResetRecovery();
+
+        if (!WorldState[1 << (int)GoapKey.incombat] &&
+            !WorldState[1 << (int)GoapKey.isdead] &&
+            AvailableGoals.OfType<WaitForHealthGoal>().FirstOrDefault() is { } recovery && recovery.CanRun())
+        {
+            Plan.Clear();
+            ParallelGoal? parallel = AvailableGoals.OfType<ParallelGoal>().FirstOrDefault();
+            return parallel != null && parallel.CanRun() ? parallel : recovery;
+        }
 
         if (requestedCorpseGoal is { } corpseGoal)
         {

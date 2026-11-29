@@ -16,6 +16,7 @@ public sealed class HealthAlarmService(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         long lastBeep = 0;
+        long lastPlayerLog = 0;
         bool sounding = false;
         try
         {
@@ -26,6 +27,16 @@ public sealed class HealthAlarmService(
                     Stopwatch.GetElapsedTime(addon.GlobalTime.LastChanged) < TimeSpan.FromSeconds(1))
                 {
                     double? hp = bits.Dead() ? 0 : player.AlarmHealthPercent();
+                    if (hp is >= 0 and < 50)
+                    {
+                        if (lastPlayerLog == 0 || Stopwatch.GetElapsedTime(lastPlayerLog) >= TimeSpan.FromSeconds(1))
+                        {
+                            lastPlayerLog = Stopwatch.GetTimestamp();
+                            logger.LogInformation("Player health alarm: health={HealthPercent:F1}%, playerInterval={IntervalMs}ms, dead={Dead}",
+                                hp.Value, HealthAlarm.IntervalMilliseconds(hp, null), bits.Dead());
+                        }
+                    }
+                    else lastPlayerLog = 0;
                     double? pet = null;
                     if (player.PetGuid != 0)
                     {
@@ -41,6 +52,7 @@ public sealed class HealthAlarmService(
                     }
                     interval = HealthAlarm.IntervalMilliseconds(hp, pet);
                 }
+                else lastPlayerLog = 0;
 
                 if (interval is null) sounding = false;
                 else if (!sounding || Stopwatch.GetElapsedTime(lastBeep).TotalMilliseconds >= interval.Value)

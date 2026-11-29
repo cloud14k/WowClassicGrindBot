@@ -4,6 +4,7 @@ using Core.GOAP;
 using Core.Goals;
 using Core.Training;
 using Game;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using PPather.Data;
@@ -33,6 +34,9 @@ internal static class Test_CorpseNavigation
         using Fixture f = new();
         LootIdentity(f);
         LootRetry(f);
+        UnknownCorpseRange(f);
+        FullBagLoot(f);
+        CursorSearchPoints();
         SlowApproach(f);
         KillCreditHandoff(f);
         EmptyMeshRoute(f);
@@ -116,6 +120,139 @@ internal static class Test_CorpseNavigation
         Call(goal, "FinishAttempt", false);
         Check(state.LootableCorpseCount == 0 && removals == 1 && state.RecentlyLooted.Count == 0,
             "A permanently failed corpse is explicitly abandoned after finite retries");
+    }
+
+    private static void UnknownCorpseRange(Fixture f)
+    {
+        f.Base.Config.Approach.ConsoleKey = ConsoleKey.F5;
+        foreach (bool lootedByApproach in new[] { true, false })
+        {
+            int guid = lootedByApproach ? 530 : 531;
+            GoapAgentState state = new() { LootableCorpseCount = 1 };
+            LootGoal goal = f.Loot(state);
+            goal.OnGoapEvent(f.Corpse(guid, 1));
+            f.DeadTarget(guid);
+            f.Base.Provider.Data[49] = 0;
+            f.Base.Backend.Pressed.Clear();
+            f.Base.Config.Approach.ResetCooldown();
+            ConsoleKey lootKey = lootedByApproach ? ConsoleKey.F5 : ConsoleKey.F3;
+            f.Base.Backend.OnPress = key =>
+            {
+                if (key != lootKey) return;
+                f.Base.SetTarget(0, false, false);
+                f.Base.Player.LootEvent.ForceUpdate((int)LootStatus.CLOSED);
+            };
+            goal.OnEnter();
+            Check(state.RecentlyLooted.SetEquals([guid]) && state.LootableCorpseCount == 0 &&
+                f.Base.Backend.Pressed.Count == (lootedByApproach ? 1 : 2),
+                $"Unknown corpse range still confirms loot on {lootKey} after the target disappears");
+        }
+    }
+
+    private static void FullBagLoot(Fixture f)
+    {
+        BagReader bags = f.Bags;
+        foreach (Bag bag in bags.Bags) bag.FreeSlot = 0;
+        f.Base.Config.KeyboardOnly = false;
+        try
+        {
+            foreach (string scenario in new[] { "NoSignal", "ClosedOnly", "StackGain", "Coins", "ApproachLoot", "SoftTarget" })
+            {
+                const int guid = 540;
+                GoapAgentState state = new() { LootableCorpseCount = 2 };
+                LootTestLogger log = new();
+                LootGoal goal = f.Loot(state, log);
+                goal.OnGoapEvent(f.Corpse(541, 1));
+                goal.OnGoapEvent(f.Corpse(guid, 2));
+                f.DeadTarget(guid);
+                if (scenario == "SoftTarget")
+                {
+                    f.Base.SetTarget(0, false, false);
+                    f.Base.Provider.Data[100] = (1 << 10) | (1 << 6) | (1 << 1) | 1;
+                    f.Base.Provider.Data[101] = guid;
+                    f.Base.Provider.Data[103] = (int)GuidType.Creature;
+                    f.Base.Bits.Update(f.Base.Provider);
+                }
+                if (scenario == "ApproachLoot") f.Base.Provider.Data[49] = 20010;
+                f.Base.Backend.Pressed.Clear();
+                f.Base.Config.Approach.ResetCooldown();
+                f.Base.Backend.OnPress = key =>
+                {
+                    if (key == ConsoleKey.Delete) f.Base.SetTarget(0, false, false);
+                    if (key != ConsoleKey.F3 && key != ConsoleKey.F5) return;
+                    if (scenario == "StackGain")
+                        Set(bags, "<HashNewOrStackGain>k__BackingField", bags.HashNewOrStackGain + 1);
+                    if (scenario == "Coins") f.Base.Player.Money.ForceUpdate(f.Base.Player.Money.Value + 12);
+                    if (scenario == "ClosedOnly" || scenario == "ApproachLoot")
+                        f.Base.Player.LootEvent.ForceUpdate((int)LootStatus.CLOSED);
+                };
+
+                goal.OnEnter();
+                goal.Update();
+                bool gain = scenario is "StackGain" or "Coins";
+                string outcome = gain ? "GainObserved" : "AttemptedUnconfirmed";
+                string source = scenario switch { "SoftTarget" => "SoftTarget", "ApproachLoot" => "Approach", _ => "Target" };
+                Check(state.LootableCorpseCount == 1 && state.RecentlyLooted.Contains(guid) == gain &&
+                    ((List<CorpseEvent>)Get(goal, "corpseLocations")).Single().PackedGuid == 541 &&
+                    !(bool)Get(goal, "retryPending") && f.Base.Backend.Pressed.Count(k => k is ConsoleKey.F3 or ConsoleKey.F5) == 1 &&
+                    log.Messages.Any(m => m.Contains($"Guid=540 Attempt=1 Source={source} Outcome={outcome} Next=Continue")),
+                    $"Full bags, {scenario}: one interaction, recorded outcome, only the bound corpse retired");
+            }
+
+            f.Base.Config.KeyboardOnly = true;
+            f.Base.Provider.Data[100] = 0;
+            f.Base.Bits.Update(f.Base.Provider);
+            f.DeadTarget(999); // Visible corpse is unrelated to the tracked kill.
+            GoapAgentState missing = new() { LootableCorpseCount = 1 };
+            LootTestLogger misses = new();
+            LootGoal retry = f.Loot(missing, misses);
+            retry.OnGoapEvent(f.Corpse(550, 1));
+            f.Base.Backend.OnPress = _ => { };
+            retry.OnEnter();
+            Check(missing.LootableCorpseCount == 1 && (bool)Get(retry, "retryPending") &&
+                misses.Messages.Any(m => m.Contains("Outcome=NoInteraction Next=Retry")),
+                "A full bag cannot turn a mismatched corpse into an attempted interaction");
+            Set(retry, "retryAfter", 0L);
+            retry.Update();
+            Check(missing.LootableCorpseCount == 0 && missing.RecentlyLooted.Count == 0 &&
+                misses.Messages.Any(m => m.Contains("Attempt=2 Source=None Outcome=NoInteraction Next=Continue")),
+                "Two acquisition misses release the corpse with a searchable final reason");
+        }
+        finally
+        {
+            foreach (Bag bag in bags.Bags) bag.FreeSlot = 10;
+            f.Base.Config.KeyboardOnly = true;
+            f.Base.Provider.Data[100] = 0;
+            f.Base.Bits.Update(f.Base.Provider);
+        }
+    }
+
+    private sealed class LootTestLogger : ILogger<LootGoal>
+    {
+        public List<string> Messages { get; } = [];
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel level) => true;
+        public void Log<TState>(LogLevel level, EventId id, TState state, Exception error,
+            Func<TState, Exception, string> format) => Messages.Add(format(state, error));
+    }
+
+    private static void CursorSearchPoints()
+    {
+        using FakeScreen screen = new();
+        using NpcResetEvent reset = new();
+        NpcNameFinder finder = new(NullLogger.Instance, screen, reset, new EmptySegments());
+        NpcNameTargetingLocations locations = new(finder)
+        {
+            FindBy = [new(0, 0), new(0, 100), new(-15, 100), new(15, 100)]
+        };
+        NpcPosition first = new(new Rectangle(100, 100, 80, 10), 10, 1);
+        NpcPosition next = new(new Rectangle(300, 100, 80, 10), 10, 1);
+        Point[] points = locations.SearchPoints(new[] { first, next }, true).ToArray();
+        Check(points.Distinct().Count() == points.Length && points.Take(4).Contains(next.ClickPoint),
+            "Cursor search checks each nameplate before deep offsets and visits each pixel once");
+        int x = first.ClickPoint.X, y = first.ClickPoint.Y + 100;
+        Check(new Point[] { new(x, y), new(x - 15, y), new(x + 15, y), new(x - 40, y), new(x + 40, y) }
+            .All(points.Contains), "Cursor search covers configured offsets and both nameplate edges at screen scale");
     }
 
     private static void SlowApproach(Fixture f)
@@ -530,7 +667,8 @@ internal static class Test_CorpseNavigation
             Set(bags, "<Bags>k__BackingField", Enumerable.Range(0, 5).Select(_ => new Bag { FreeSlot = 10 }).ToArray());
         }
         public CorpseEvent Corpse(int guid, float offset) => new(new(offset, offset, 0), 1, 0, Base.Player.MapPos, guid);
-        public LootGoal Loot(GoapAgentState state) => new(NullLogger<LootGoal>.Instance, Base.Input, Base.Wait, Base.Player,
+        public BagReader Bags => bags;
+        public LootGoal Loot(GoapAgentState state, ILogger<LootGoal> log = null) => new(log ?? NullLogger<LootGoal>.Instance, Base.Input, Base.Wait, Base.Player,
             null, bags, new StopMoving(Base.ProcessInput, Base.Player, session, Base.Bits), Base.Bits, Base.Config,
             targeting, Direction, state, Base.CombatLog, stopping, Recorder);
         public void DeadTarget(int guid)

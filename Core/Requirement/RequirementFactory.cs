@@ -315,7 +315,7 @@ public sealed partial class RequirementFactory
 
         expressionParser = new ExpressionParser(
             intVariables, this.boolVariables, this.requirementMap, logger,
-            new HashSet<string> { "PetHealth%", ManaP, "Mana", "Energy", "Rage", "RunicPower", "Focus" });
+            new HashSet<string> { HealthP, "PetHealth%", ManaP, "Mana", "Energy", "Rage", "RunicPower", "Focus" });
 
         BindPathSettingsIntVariables(classConfig.Paths);
 

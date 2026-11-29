@@ -1,5 +1,6 @@
 using System.Reflection;
 using Game;
+using SharedLib;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SixLabors.ImageSharp;
@@ -72,9 +73,10 @@ sealed class FakeInput : IInput, IDisposable
     public void KeyUp(int key) { }
     public int PressRandom(int key, int milliseconds) => milliseconds;
     public int PressRandom(int key, int milliseconds, CancellationToken token) => milliseconds;
+    public int PressRandomWithModifier(int key, ModifierKey modifier, int milliseconds, CancellationToken token) => milliseconds;
     public void PressFixed(int key, int milliseconds, CancellationToken token) { }
-    public void SetCursorPos(Point p) { }
-    public void RightClick(Point p) { }
+    public bool SetCursorPos(Point p) => true;
+    public bool RightClick(Point p) => true;
     public void LeftClick(Point p) { }
     public void SendText(string text) { }
 }

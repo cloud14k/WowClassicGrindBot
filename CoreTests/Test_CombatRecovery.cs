@@ -225,8 +225,8 @@ internal static class Test_CombatRecovery
             => PressRandom(key, milliseconds, token);
         public void KeyDown(int key) { States.Add(((ConsoleKey)key, true)); }
         public void KeyUp(int key) { States.Add(((ConsoleKey)key, false)); }
-        public void SetCursorPos(Point point) { }
-        public void RightClick(Point point) { }
+        public bool SetCursorPos(Point point) => true;
+        public bool RightClick(Point point) => true;
         public void LeftClick(Point point) { }
         public void SendText(string value) { }
     }

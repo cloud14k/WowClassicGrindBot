@@ -89,14 +89,21 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
     public int HealthCurrent() => IsRestrictedCell(10) || IsRestrictedCell(11)
         ? RestrictedPercent(reader.GetInt(11), reader.GetInt(10), probeCapture?.ProbeObservation?.Health) ?? 0
         : reader.GetInt(11);
-    public int HealthPercent() => IsRestrictedCell(10) || IsRestrictedCell(11)
+    public int HealthPercent() => Version == ClientVersion.Forever
+        ? VisualPercent(probeCapture?.ProbeObservation?.Health)
+        : IsRestrictedCell(10) || IsRestrictedCell(11)
         ? RestrictedPercent(reader.GetInt(11), reader.GetInt(10), probeCapture?.ProbeObservation?.Health) ?? 0
         : (1 + reader.GetInt(11)) * 100 / (1 + reader.GetInt(10));
 
-    // Unlike HealthPercent, an unavailable reading must not look like death to an alarm.
-    public double? AlarmHealthPercent() => IsRestrictedCell(10) || IsRestrictedCell(11)
-        ? RestrictedPercent(reader.GetInt(11), reader.GetInt(10), probeCapture?.ProbeObservation?.Health)
-        : reader.GetInt(10) > 0 ? Math.Clamp(reader.GetInt(11) * 100.0 / reader.GetInt(10), 0, 100) : null;
+    // The alarm must use the same fresh visual bar as the UI. Addon health
+    // cells may be restricted, so an unavailable visual reading stays unknown.
+    public double? AlarmHealthPercent()
+    {
+        float? visualHealth = probeCapture?.ProbeObservation?.Health;
+        if (visualHealth is >= 0 and <= 1)
+            return Math.Clamp(visualHealth.Value * 100.0, 0, 100);
+        return null;
+    }
 
     public int PTMax() => ReadAmount(12);
     public int PTCurrent() => IsRestrictedCell(13)
@@ -105,15 +112,18 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
         ? RestrictedPercent(reader.GetInt(13), reader.GetInt(12), probeCapture?.ProbeObservation?.Power) ?? -1
         : reader.GetInt(12) == 0 ? 0 : Math.Clamp(reader.GetInt(13) * 100 / reader.GetInt(12), 0, 100);
 
-    // Forever hunters use mana as their displayed resource. UnitPowerType can itself
-    // be restricted, leaving the addon's displayed-mana flag unset.
+    // UnitPowerType can itself be restricted, leaving the displayed-mana flag
+    // unset. These Forever classes always display mana as their primary power.
     private float? DisplayedMana => ((reader.GetInt(100) & AddonBits.DisplayedManaMask) != 0 ||
-        (Version == ClientVersion.Forever && Class == UnitClass.Hunter))
+        (Version == ClientVersion.Forever && Class is UnitClass.Hunter or UnitClass.Mage or
+            UnitClass.Priest or UnitClass.Warlock or UnitClass.Paladin or UnitClass.Shaman))
         ? probeCapture?.ProbeObservation?.Power : null;
     public int ManaMax() => ReadAmount(14);
     public int ManaCurrent() => IsRestrictedCell(15)
         ? EstimatePower(ManaMax(), DisplayedMana) : reader.GetInt(15);
-    public int ManaPercent() => IsRestrictedCell(14) || IsRestrictedCell(15)
+    public int ManaPercent() => Version == ClientVersion.Forever
+        ? VisualPercent(DisplayedMana)
+        : IsRestrictedCell(14) || IsRestrictedCell(15)
         ? RestrictedPercent(reader.GetInt(15), reader.GetInt(14), DisplayedMana) ?? -1
         : (1 + reader.GetInt(15)) * 100 / (1 + reader.GetInt(14));
 
@@ -148,6 +158,9 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
             return null;
         return Math.Clamp((int)MathF.Round(visualFraction.Value * 100), 0, 100);
     }
+
+    private static int VisualPercent(float? fraction) => fraction is >= 0 and <= 1
+        ? Math.Clamp((int)MathF.Round(fraction.Value * 100), 0, 100) : -1;
 
     private int ReadAmount(int cell) => IsRestrictedCell(cell) ? -1 : reader.GetInt(cell);
 

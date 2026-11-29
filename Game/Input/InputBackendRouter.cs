@@ -177,8 +177,8 @@ internal sealed class InputBackendRouter : IInput, IDisposable
     }
 
     public void PressFixed(int key, int milliseconds, CancellationToken token) { lock (gate) GetActiveLocked().PressFixed(key, milliseconds, token); }
-    public void SetCursorPos(SixLabors.ImageSharp.Point point) { lock (gate) GetActiveLocked().SetCursorPos(point); }
-    public void RightClick(SixLabors.ImageSharp.Point point) { lock (gate) GetActiveLocked().RightClick(point); }
+    public bool SetCursorPos(SixLabors.ImageSharp.Point point) { lock (gate) return GetActiveLocked().SetCursorPos(point); }
+    public bool RightClick(SixLabors.ImageSharp.Point point) { lock (gate) return GetActiveLocked().RightClick(point); }
     public void LeftClick(SixLabors.ImageSharp.Point point) { lock (gate) GetActiveLocked().LeftClick(point); }
     public void SendText(string text) { lock (gate) GetActiveLocked().SendText(text); }
 

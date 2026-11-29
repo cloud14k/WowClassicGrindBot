@@ -225,6 +225,7 @@ public static class GoalFactory
             if (classConfig.Parallel.Sequence.Length > 0)
             {
                 services.AddScoped<GoapGoal, ParallelGoal>();
+                services.AddScoped<GoapGoal, WaitForHealthGoal>();
             }
 
             ResolveAdhocGoals(services, classConfig);
@@ -254,6 +255,7 @@ public static class GoalFactory
             if (classConfig.Parallel.Sequence.Length > 0)
             {
                 services.AddScoped<GoapGoal, ParallelGoal>();
+                services.AddScoped<GoapGoal, WaitForHealthGoal>();
             }
 
             ResolveAdhocGoals(services, classConfig);
@@ -289,6 +291,7 @@ public static class GoalFactory
             if (classConfig.Parallel.Sequence.Length > 0)
             {
                 services.AddScoped<GoapGoal, ParallelGoal>();
+                services.AddScoped<GoapGoal, WaitForHealthGoal>();
             }
 
             ResolveAdhocGoals(services, classConfig);

@@ -84,10 +84,11 @@ public sealed class InputWindowsNative : IInput
             PostKey(WM_KEYUP, VK_SHIFT, MakeKeyUpLParam(VK_SHIFT), false);
     }
 
-    private void PostKey(uint message, int key, int lParam, bool down, int? durationMs = null)
+    private bool PostKey(uint message, int key, int lParam, bool down, int? durationMs = null)
     {
-        if (PostMessage(process.MainWindowHandle, message, key, lParam))
-            ExecutionObserver?.OnKeyboard((ConsoleKey)key, down, durationMs);
+        bool sent = PostMessage(process.MainWindowHandle, message, key, lParam);
+        if (sent) ExecutionObserver?.OnKeyboard((ConsoleKey)key, down, durationMs);
+        return sent;
     }
 
     public void KeyDown(int key)
@@ -129,24 +130,25 @@ public sealed class InputWindowsNative : IInput
         int upLParam = MakeKeyUpLParam(actualKey, extended);
 
         int delay = DelayTime(milliseconds);
+        bool down, up;
         try
         {
             PressModifiersDown(shift, ctrl, alt);
             long holdStart = Stopwatch.GetTimestamp();
             try
             {
-                PostKey(WM_KEYDOWN, actualKey, downLParam, true);
+                down = PostKey(WM_KEYDOWN, actualKey, downLParam, true);
                 token.WaitHandle.WaitOne(delay);
             }
             finally
             {
-                PostKey(WM_KEYUP, actualKey, upLParam, false,
+                up = PostKey(WM_KEYUP, actualKey, upLParam, false,
                     (int)Stopwatch.GetElapsedTime(holdStart).TotalMilliseconds);
             }
         }
         finally { ReleaseModifiersUp(shift, ctrl, alt); }
 
-        return delay;
+        return down && up ? delay : 0;
     }
 
     public void PressFixed(int key, int milliseconds, CancellationToken token)
@@ -184,7 +186,7 @@ public sealed class InputWindowsNative : IInput
             ExecutionObserver?.OnMouse("LeftUp", screenPoint);
     }
 
-    public void RightClick(Point p)
+    public bool RightClick(Point p)
     {
         Point screenPoint = p;
         SetCursorPos(p);
@@ -192,17 +194,21 @@ public sealed class InputWindowsNative : IInput
         ScreenToClient(process.MainWindowHandle, ref p);
         int lparam = MakeLParam(p.X, p.Y);
 
-        if (PostMessage(process.MainWindowHandle, WM_RBUTTONDOWN, 0, lparam))
+        bool down = PostMessage(process.MainWindowHandle, WM_RBUTTONDOWN, 0, lparam);
+        if (down)
             ExecutionObserver?.OnMouse("RightDown", screenPoint);
         token.WaitHandle.WaitOne(DelayTime(maxDelay));
-        if (PostMessage(process.MainWindowHandle, WM_RBUTTONUP, 0, lparam))
+        bool up = PostMessage(process.MainWindowHandle, WM_RBUTTONUP, 0, lparam);
+        if (up)
             ExecutionObserver?.OnMouse("RightUp", screenPoint);
+        return down && up;
     }
 
-    public void SetCursorPos(Point p)
+    public bool SetCursorPos(Point p)
     {
-        if (WinAPI.NativeMethods.SetCursorPos(p.X, p.Y))
-            ExecutionObserver?.OnMouse("Move", p);
+        bool moved = WinAPI.NativeMethods.SetCursorPos(p.X, p.Y);
+        if (moved) ExecutionObserver?.OnMouse("Move", p);
+        return moved;
     }
 
     public void SendText(string text)

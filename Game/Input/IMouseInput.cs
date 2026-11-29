@@ -6,9 +6,9 @@ namespace Game;
 
 public interface IMouseInput
 {
-    void SetCursorPos(Point p);
+    bool SetCursorPos(Point p);
 
-    void RightClick(Point p);
+    bool RightClick(Point p);
 
     void LeftClick(Point p);
 

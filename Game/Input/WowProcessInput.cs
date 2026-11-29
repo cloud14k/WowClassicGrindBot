@@ -251,14 +251,14 @@ public sealed partial class WowProcessInput : IMouseInput, IDisposable
             KeyUp(key, forced);
     }
 
-    public void SetCursorPos(Point p)
+    public bool SetCursorPos(Point p)
     {
-        nativeInput.SetCursorPos(p);
+        return nativeInput.SetCursorPos(p);
     }
 
-    public void RightClick(Point p)
+    public bool RightClick(Point p)
     {
-        nativeInput.RightClick(p);
+        return nativeInput.RightClick(p);
     }
 
     public void LeftClick(Point p)

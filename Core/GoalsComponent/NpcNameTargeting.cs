@@ -10,7 +10,6 @@ using SixLabors.ImageSharp;
 
 using System;
 using System.Collections.Generic;
-using System.Runtime.CompilerServices;
 using System.Threading;
 
 using static Core.BlacklistSourceType;
@@ -42,7 +41,6 @@ public sealed partial class NpcNameTargeting : IDisposable
     public int NpcCount => npcNameFinder.NpcCount;
 
     private Point[] Targeting => locations.Targeting;
-    private Point[] locFindBy => locations.FindBy;
 
     public NpcNameTargeting(ILogger<NpcNameTargeting> logger,
         CancellationTokenSource cts, IWowScreen screen,
@@ -142,8 +140,7 @@ public sealed partial class NpcNameTargeting : IDisposable
             input.InteractMouseOver(token);
             wait.Update(token);
 
-            LogFoundTarget(logger, cls, mouseOverReader.MouseOverId,
-                npc.Rect);
+            LogFoundTarget(logger, cls, mouseOverReader.MouseOverId, p);
 
             return true;
         }
@@ -151,74 +148,40 @@ public sealed partial class NpcNameTargeting : IDisposable
         return false;
     }
 
-    [SkipLocalsInit]
     public bool FindBy(ReadOnlySpan<CursorType> cursors, CancellationToken token, bool rightClick = false,
-        Func<bool>? canInteract = null)
+        Func<bool>? canInteract = null, Func<bool>? stopSearch = null)
     {
-        int c = locFindBy.Length;
-        const int e = 3;
-        Span<Point> attempts = stackalloc Point[c + (c * e)];
-
-        float w = npcNameFinder.ScaleToRefWidth;
-        float h = npcNameFinder.ScaleToRefHeight;
-
         screen.GetRectangle(out Rectangle screenRect);
+        Point origin = npcNameFinder.ToScreenCoordinates();
 
-        ReadOnlySpan<NpcPosition> span = npcNameFinder.Npcs;
-        for (int i = 0;
-            i < span.Length &&
-            !token.IsCancellationRequested &&
-            !gmws.GameMenuWindowShown();
-            i++)
+        foreach (Point candidate in locations.SearchPoints(npcNameFinder.Npcs, npcNameFinder.nameType == NpcNames.Corpse))
         {
-            ref readonly NpcPosition npc = ref span[i];
-            for (int j = 0; j < c; j += e)
+            if (token.IsCancellationRequested || gmws.GameMenuWindowShown() || stopSearch?.Invoke() == true)
+                return false;
+
+            Point p = candidate;
+            p.Offset(origin);
+            if (!screenRect.Contains(p)) continue;
+
+            if (!input.SetCursorPos(p)) continue;
+            // Classify the updated cursor. A validated click also needs fresh addon mouseover data.
+            if (canInteract != null) wait.Update(token);
+            else wait.Update(500);
+
+            if (token.IsCancellationRequested || gmws.GameMenuWindowShown() || stopSearch?.Invoke() == true)
+                return false;
+
+            classifier.Classify(out CursorType cls, out _);
+            if (cursors.BinarySearch(cls, Comparer<CursorType>.Default) < 0 || canInteract?.Invoke() == false)
+                continue;
+
+            if (rightClick)
             {
-                Point p = locFindBy[j];
-                attempts[j] = p;
-                attempts[j + c] = new Point(npc.Rect.Width / 2, p.Y).Scale(w, h);
-                attempts[j + c + 1] = new Point(-npc.Rect.Width / 2, p.Y).Scale(w, h);
+                if (!input.RightClick(p)) continue;
             }
-
-            for (int k = 0;
-                k < attempts.Length &&
-                !token.IsCancellationRequested &&
-                !gmws.GameMenuWindowShown();
-                k++)
-            {
-                Point p = attempts[k];
-                p.Offset(npc.ClickPoint);
-                p.Offset(npcNameFinder.ToScreenCoordinates());
-
-                if (!screenRect.Contains(p))
-                {
-                    continue;
-                }
-
-                input.SetCursorPos(p);
-
-                // A corpse transaction needs the identity under this cursor,
-                // not the previous frame's mouseover unit.
-                if (canInteract != null) wait.Update(token);
-
-                classifier.Classify(out CursorType cls, out _);
-                if (cursors.BinarySearch(cls, Comparer<CursorType>.Default) != -1)
-                {
-                    if (canInteract != null && !canInteract()) continue;
-                    // InteractMouseOver depends on a configured game key binding.
-                    // Corpse loot should still work when that binding is missing or
-                    // stale, so allow loot callers to click the detected corpse
-                    // nameplate directly as a fallback.
-                    if (rightClick)
-                        input.RightClick(p);
-                    else
-                        input.InteractMouseOver(token);
-                    LogFoundTarget(logger, cls, mouseOverReader.MouseOverId, npc.Rect);
-                    return true;
-                }
-
-                wait.Update(500); // workaround for CoreTests when the wait is not updated by the GlobalTime change
-            }
+            else input.InteractMouseOver(token);
+            LogFoundTarget(logger, cls, mouseOverReader.MouseOverId, p);
+            return true;
         }
         return false;
     }
@@ -234,8 +197,8 @@ public sealed partial class NpcNameTargeting : IDisposable
     [LoggerMessage(
         EventId = 0161,
         Level = LogLevel.Information,
-        Message = "NPC found: {cursorType} | {mouseOverId} | {rect}")]
-    static partial void LogFoundTarget(ILogger logger, CursorType cursorType, int mouseOverId, Rectangle rect);
+        Message = "NPC found: {cursorType} | {mouseOverId} | {point}")]
+    static partial void LogFoundTarget(ILogger logger, CursorType cursorType, int mouseOverId, Point point);
 
     #endregion
 }

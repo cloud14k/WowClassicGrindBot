@@ -1,6 +1,7 @@
 ﻿using Core.GOAP;
 
 using Microsoft.Extensions.Logging;
+using System;
 
 namespace Core.Goals;
 
@@ -19,6 +20,15 @@ public sealed class ParallelGoal : GoapGoal
     private static bool None() => false;
 
     private bool castSuccess;
+    private bool foodUsed;
+    private bool drinkUsed;
+
+    public (bool Food, bool Drink) TakeRecoveryActions()
+    {
+        var result = (foodUsed, drinkUsed);
+        foodUsed = drinkUsed = false;
+        return result;
+    }
 
     public ParallelGoal(ILogger logger, ConfigurableInput input, Wait wait,
         PlayerReader playerReader, StopMoving stopMoving, ClassConfiguration classConfig,
@@ -80,6 +90,8 @@ public sealed class ParallelGoal : GoapGoal
             {
                 if (castingHandler.CastIfReady(Keys[i], None))
                 {
+                    if (Keys[i].Name.Equals("Food", StringComparison.OrdinalIgnoreCase)) foodUsed = true;
+                    if (Keys[i].Name.Equals("Drink", StringComparison.OrdinalIgnoreCase)) drinkUsed = true;
                     Keys[i].SetClicked();
                     castSuccess = true;
                 }

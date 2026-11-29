@@ -20,9 +20,9 @@ public interface IInput
 
     void PressFixed(int key, int milliseconds, CancellationToken token);
 
-    void SetCursorPos(Point p);
+    bool SetCursorPos(Point p);
 
-    void RightClick(Point p);
+    bool RightClick(Point p);
 
     void LeftClick(Point p);
 

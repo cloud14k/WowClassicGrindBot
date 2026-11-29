@@ -19,12 +19,12 @@ internal sealed class MockWowProcessInput : IMouseInput
         throw new NotImplementedException();
     }
 
-    public void RightClick(Point p)
+    public bool RightClick(Point p)
     {
         throw new NotImplementedException();
     }
 
-    public void SetCursorPos(Point p)
+    public bool SetCursorPos(Point p)
     {
         throw new NotImplementedException();
     }

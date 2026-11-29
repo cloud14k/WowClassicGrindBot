@@ -231,12 +231,7 @@ public sealed class Esp32HidInput : IInput, IDisposable
         }
     }
 
-    public void SetCursorPos(Point p)
-    {
-        TrySetCursorPos(p);
-    }
-
-    private bool TrySetCursorPos(Point p)
+    public bool SetCursorPos(Point p)
     {
         while (true)
         {
@@ -260,22 +255,22 @@ public sealed class Esp32HidInput : IInput, IDisposable
         }
     }
 
-    public void RightClick(Point p) => Click(p, 2);
+    public bool RightClick(Point p) => Click(p, 2);
     public void LeftClick(Point p) => Click(p, 1);
 
-    private void Click(Point p, byte button)
+    private bool Click(Point p, byte button)
     {
         while (true)
         {
-            if (!TrySetCursorPos(p))
-                return;
+            if (!SetCursorPos(p))
+                return false;
             WaitForForeground();
             try
             {
                 client.ClickAsync(button, FocusToken).GetAwaiter().GetResult();
                 ExecutionObserver?.OnMouse(button == 1 ? "LeftDown" : "RightDown", p);
                 ExecutionObserver?.OnMouse(button == 1 ? "LeftUp" : "RightUp", p);
-                return;
+                return true;
             }
             catch (OperationCanceledException) when (!stopping.IsCancellationRequested && !IsOutputAllowed()) { }
             catch (Exception) when (!stopping.IsCancellationRequested && !IsOutputAllowed()) { }
