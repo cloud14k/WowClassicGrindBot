@@ -36,6 +36,8 @@ internal static class Test_CorpseNavigation
         LootRetry(f);
         UnknownCorpseRange(f);
         FullBagLoot(f);
+        CursorHashUsesEveryPixel();
+        ForeverCursorHashes();
         CursorSearchPoints();
         SlowApproach(f);
         KillCreditHandoff(f);
@@ -236,6 +238,42 @@ internal static class Test_CorpseNavigation
             Func<TState, Exception, string> format) => Messages.Add(format(state, error));
     }
 
+    private static void CursorHashUsesEveryPixel()
+    {
+        using System.Drawing.Bitmap image = new(8, 8);
+        using System.Drawing.Bitmap scaled = new(8, 8, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using System.Drawing.Graphics graphics = System.Drawing.Graphics.FromImage(scaled);
+        image.SetPixel(1, 0, System.Drawing.Color.White);
+        image.SetPixel(7, 7, System.Drawing.Color.White);
+
+        ulong hash = ImageHashing.AverageHash(image, scaled, graphics, out _);
+        Check(hash == ((1UL << 62) | 1UL), "Cursor hash includes odd columns and the bottom-right pixel");
+    }
+
+    private static void ForeverCursorHashes()
+    {
+        (ulong Hash, CursorType Type)[] samples =
+        [
+            (16208587516100476928, CursorType.Kill),
+            (17361649723433287680, CursorType.None),
+            (17363902109241573376, CursorType.Loot),
+        ];
+
+        using CursorClassifier classifier = new();
+        using System.Drawing.Bitmap image = new(8, 8);
+        foreach ((ulong hash, CursorType type) in samples)
+        {
+            // Reconstruct the thresholded image from the observed hash bits.
+            for (int i = 0; i < 64; i++)
+                image.SetPixel(i % 8, i / 8, (hash & (1UL << (63 - i))) != 0
+                    ? System.Drawing.Color.White : System.Drawing.Color.Black);
+
+            CursorSample sample = classifier.InspectImage(image);
+            Check(sample.Hash == hash && sample.Type == type,
+                $"Forever cursor {hash} should be {type}, got {sample.Type} ({sample.Hash})");
+        }
+    }
+
     private static void CursorSearchPoints()
     {
         using FakeScreen screen = new();
@@ -243,7 +281,7 @@ internal static class Test_CorpseNavigation
         NpcNameFinder finder = new(NullLogger.Instance, screen, reset, new EmptySegments());
         NpcNameTargetingLocations locations = new(finder)
         {
-            FindBy = [new(0, 0), new(0, 100), new(-15, 100), new(15, 100)]
+            FindBy = [new(0, 0), new(0, 15), new(0, 100), new(-15, 100), new(15, 100)]
         };
         NpcPosition first = new(new Rectangle(100, 100, 80, 10), 10, 1);
         NpcPosition next = new(new Rectangle(300, 100, 80, 10), 10, 1);
@@ -251,6 +289,9 @@ internal static class Test_CorpseNavigation
         Check(points.Distinct().Count() == points.Length && points.Take(4).Contains(next.ClickPoint),
             "Cursor search checks each nameplate before deep offsets and visits each pixel once");
         int x = first.ClickPoint.X, y = first.ClickPoint.Y + 100;
+        int nearSecond = Array.IndexOf(points, new(next.ClickPoint.X, next.ClickPoint.Y + 15));
+        Check(nearSecond >= 0 && nearSecond < Array.IndexOf(points, new(x, y)),
+            "Cursor search checks near offsets of later corpses before deep offsets");
         Check(new Point[] { new(x, y), new(x - 15, y), new(x + 15, y), new(x - 40, y), new(x + 40, y) }
             .All(points.Contains), "Cursor search covers configured offsets and both nameplate edges at screen scale");
     }

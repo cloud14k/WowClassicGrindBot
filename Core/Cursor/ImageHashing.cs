@@ -21,39 +21,49 @@ public static class ImageHashing
     /// <param name="image">The image to hash.</param>
     /// <returns>The hash of the image.</returns> 
     [SkipLocalsInit]
-    public static unsafe ulong AverageHash(Bitmap image, Bitmap scaled, Graphics g)
+    public static unsafe ulong AverageHash(Bitmap image, Bitmap scaled, Graphics g, out ulong legacyHash)
     {
         Rectangle rect = new(0, 0, 8, 8);
         g.Clear(Color.Transparent);
         g.DrawImage(image, rect);
 
-        // Reduce colors to 6-bit grayscale and calculate average color value
+        // Store each pixel's intensity at its actual row and column.
         Span<byte> grayscale = stackalloc byte[64];
-
-        const int bytesPerPixel = 4; //Image.GetPixelFormatSize(squeezed.PixelFormat) / 8;
         BitmapData data = scaled.LockBits(rect, ImageLockMode.ReadOnly, scaled.PixelFormat);
-
-        uint averageValue = 0;
-        for (int i = 0; i < 64; i++)
+        try
         {
-            byte* pixel = (byte*)data.Scan0 + (data.Stride * i / 8) + (bytesPerPixel * i % 8);
-            uint argb = (uint)(pixel[0] | (pixel[1] << 8) | (pixel[2] << 16) | (pixel[3] << 24));
-            uint gray = (argb & 0x00ff0000) >> 16;
-            gray += (argb & 0x0000ff00) >> 8;
-            gray += (argb & 0x000000ff);
-            gray >>= 2; // divide by 12
-
-            grayscale[i] = (byte)gray;
-            averageValue += gray;
+            for (int y = 0; y < 8; y++)
+            {
+                byte* row = (byte*)data.Scan0 + y * data.Stride;
+                for (int x = 0; x < 8; x++)
+                {
+                    byte* pixel = row + x * 4;
+                    grayscale[y * 8 + x] = (byte)((pixel[0] + pixel[1] + pixel[2]) >> 2);
+                }
+            }
         }
-        scaled.UnlockBits(data);
+        finally
+        {
+            scaled.UnlockBits(data);
+        }
 
-        averageValue /= 64;
+        // Old templates without a source bitmap used consecutive pairs of even
+        // pixels. The final sample was outside the bitmap. Never read or match it.
+        Span<byte> legacy = stackalloc byte[63];
+        for (int i = 0; i < legacy.Length; i++)
+            legacy[i] = grayscale[i + (i & 1)];
+        legacyHash = Hash(legacy);
+        return Hash(grayscale);
+    }
 
-        // Compute the hash: each bit is a pixel
-        // 1 = higher than average, 0 = lower than average
+    private static ulong Hash(ReadOnlySpan<byte> grayscale)
+    {
+        int sum = 0;
+        foreach (byte gray in grayscale) sum += gray;
+        int averageValue = sum / grayscale.Length;
+
         ulong hash = 0;
-        for (int i = 0; i < 64; i++)
+        for (int i = 0; i < grayscale.Length; i++)
         {
             if (grayscale[i] >= averageValue)
             {

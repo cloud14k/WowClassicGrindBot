@@ -14,6 +14,8 @@ using SharedLib.NpcFinder;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -41,6 +43,7 @@ internal sealed class Program
         ["input"] = Test_Input,
         ["cursor-grab"] = Test_CursorGrabber,
         ["cursor-compare"] = Test_CursorCompare,
+        ["cursor-hash"] = Test_CursorHash,
         ["minimap"] = Test_MinimapNodeFinder,
         ["find-target"] = Test_FindTargetByCursor,
         ["pather"] = Test_PPather,
@@ -71,7 +74,7 @@ internal sealed class Program
 
     /// <summary>Suites that need no WoW process - see the attach decision in Main.</summary>
     private static readonly HashSet<string> offlineSuites =
-        new(StringComparer.OrdinalIgnoreCase) { "navmesh", "navmesh-cache", "p45", "forever-region", "routegen", "npc-regression", "combat-recovery", "goal-liveness", "corpse-navigation", "navmesh-follow", "probe-screenshot", "forever-xp", "probe-watch", "position-watch", "state", "keybindings", "record", "health-alarm" };
+        new(StringComparer.OrdinalIgnoreCase) { "navmesh", "navmesh-cache", "p45", "forever-region", "routegen", "npc-regression", "combat-recovery", "goal-liveness", "corpse-navigation", "navmesh-follow", "probe-screenshot", "forever-xp", "probe-watch", "position-watch", "state", "keybindings", "record", "health-alarm", "cursor-grab", "cursor-compare", "cursor-hash" };
 
     public static Task Main(string[] args)
     {
@@ -324,16 +327,42 @@ internal sealed class Program
 
     private static void Test_CursorGrabber(string[] args)
     {
+        if (args.Length > 2 || (args.Length == 2 && (!int.TryParse(args[1], out int seconds) || seconds is < 1 or > 60)))
+            throw new ArgumentException("Usage: cursor-grab [output-directory] [seconds (1-60)]");
+
+        string saveDirectory = args.Length > 0 ? Directory.CreateDirectory(args[0]).FullName : null;
+        int duration = args.Length == 2 ? int.Parse(args[1]) : 5;
+        if (saveDirectory != null)
+            Log.Logger.Information("Saving cursor PNGs to {Directory} for {Duration}s", saveDirectory, duration);
+
         using CursorClassifier classifier = new();
-        int i = 5;
-        while (i > 0)
+        for (int i = 0; i < duration; i++)
         {
             Thread.Sleep(1000);
+            if (classifier.TrySample(out CursorSample sample, saveDirectory))
+                Log.Logger.Information("{Cursor} similarity={Similarity:F1}% hash={Hash}",
+                    sample.Type, sample.Similarity, sample.Hash);
+            else
+                Log.Logger.Information("No visible Windows cursor was captured");
+        }
+    }
 
-            classifier.Classify(out CursorType cursorType, out _);
-            Log.Logger.Information($"{cursorType.ToString()}");
+    private static void Test_CursorHash(string[] args)
+    {
+        if (args.Length != 1) throw new ArgumentException("Usage: cursor-hash <image-file-or-directory>");
 
-            i--;
+        IEnumerable<string> files = Directory.Exists(args[0])
+            ? Directory.EnumerateFiles(args[0]).Where(file =>
+                Path.GetExtension(file).Equals(".png", StringComparison.OrdinalIgnoreCase) ||
+                Path.GetExtension(file).Equals(".bmp", StringComparison.OrdinalIgnoreCase)).Order()
+            : [args[0]];
+        using CursorClassifier classifier = new();
+        foreach (string file in files)
+        {
+            using Bitmap bitmap = new(file);
+            CursorSample sample = classifier.InspectImage(bitmap);
+            Log.Logger.Information("{File} hash={Hash} {Cursor} similarity={Similarity:F1}%",
+                Path.GetFileName(file), sample.Hash, sample.Type, sample.Similarity);
         }
     }
 

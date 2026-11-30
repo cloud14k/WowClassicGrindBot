@@ -8,16 +8,36 @@ using System.Runtime.InteropServices;
 
 using static WinAPI.NativeMethods;
 
-#pragma warning disable CS0162
-
 namespace Core;
+
+public readonly record struct CursorSample(ulong Hash, CursorType Type, double Similarity);
 
 public sealed class CursorClassifier : IDisposable
 {
-    private const bool saveImage = false;
+    private const double MinimumSimilarity = 80;
+    private const ulong ForeverKillHash = 16208587516100476928;
+    private const ulong ForeverLootHash = 17363902109241573376;
 
-    // index matches CursorType order
+    // Rebuilt from the reference captures in Cursors/ using cursor-hash.
+    // Rows are in CursorType order, and identical hashes in one row are stored once.
     private static readonly ulong[][] imageHashes =
+    [
+        [17327666082450636800, 4665762466636897280, 2186180821493494038, 2168166422975754294], // None
+        [16208728271408274973, 16208728271408270861],                                          // Kill
+        [16206449657020954648, 16493554133265823760],                                          // Loot
+        [13901748376454707200],                                                                // Skin
+        [13965130540567294982, 13893072946529334276],                                          // Mine
+        [14483575814880256032, 13907115062576832512],                                          // Herb
+        [17940331267907139584, 17940331276598261760],                                          // Vendor
+        [16788537869809489920, 13897578752758519816, 14185844589096599552, 16203597951057002496], // Repair
+        [13893076532927934464, 13900043038601523200],                                          // Innkeeper
+        [14770925090180439068, 17076768099394133020],                                          // Quest
+        [],                                                                                   // Speak (no source image)
+        [4665869401553600256]                                                                  // Mail
+    ];
+
+    // Preserve compatibility for older clients, including variants without a source image.
+    private static readonly ulong[][] legacyHashes =
     [
         [4645529528554094592, 4665762466636896256, 6376251547633783040, 6376251547633783552],                           // None
         [9286546093378506253, 16208728271425048093, 16208728271425052189, 16276563724689350168, 16276563724695641624],  // Kill
@@ -64,42 +84,78 @@ public sealed class CursorClassifier : IDisposable
 
     public void Classify(out CursorType classification, out double similarity)
     {
+        TrySample(out CursorSample sample);
+        classification = sample.Type;
+        similarity = sample.Similarity;
+    }
+
+    public bool TrySample(out CursorSample sample, string? saveDirectory = null)
+    {
+        sample = default;
         CURSORINFO cursorInfo = new();
         cursorInfo.cbSize = Marshal.SizeOf(cursorInfo);
-        if (GetCursorInfo(ref cursorInfo) &&
-            cursorInfo.flags == CURSOR_SHOWING)
+        if (!GetCursorInfo(ref cursorInfo) ||
+            (cursorInfo.flags & CURSOR_SHOWING) == 0 || cursorInfo.hCursor == 0)
+            return false;
+
+        graphics.Clear(Color.Transparent);
+        nint hdc = graphics.GetHdc();
+        try
         {
-            graphics.Clear(Color.Transparent);
-            DrawIcon(graphics.GetHdc(), 0, 0, cursorInfo.hCursor);
-            graphics.ReleaseHdc();
+            if (!DrawIcon(hdc, 0, 0, cursorInfo.hCursor)) return false;
+        }
+        finally
+        {
+            graphics.ReleaseHdc(hdc);
         }
 
-        ulong cursorHash = ImageHashing.AverageHash(bitmap, scaledBitmap, scaledGraphics);
-        if (saveImage)
+        sample = InspectImage(bitmap);
+        if (saveDirectory != null)
         {
-            string path = Path.Join("..", "..", "..", "..", "Cursors", $"{cursorHash}.bmp");
+            string path = Path.Combine(saveDirectory, $"{sample.Hash}.png");
             if (!File.Exists(path))
-            {
-                bitmap.Save(path);
-            }
+                bitmap.Save(path, ImageFormat.Png);
         }
+        Debug.WriteLine($"[CursorClassifier.Classify] {sample.Hash} - {sample.Type} - {sample.Similarity}");
+        return true;
+    }
 
-        int index = 0;
-        similarity = 0;
-        for (int i = 0; i < imageHashes.Length; i++)
+    public CursorSample InspectImage(Bitmap image)
+    {
+        ulong hash = ImageHashing.AverageHash(image, scaledBitmap, scaledGraphics, out ulong legacyHash);
+        // Fuzzy matching these Forever hashes would also match its normal hand cursor.
+        if (hash == ForeverKillHash)
+            return new(hash, CursorType.Kill, 100);
+        if (hash == ForeverLootHash)
+            return new(hash, CursorType.Loot, 100);
+
+        (CursorType type, double similarity) = BestMatch(hash, imageHashes, ulong.MaxValue);
+        if (similarity < 100)
         {
-            for (int j = 0; j < imageHashes[i].Length; j++)
+            (CursorType previousType, double previousSimilarity) = BestMatch(legacyHash, legacyHashes, ~1UL);
+            if (previousSimilarity == 100 || similarity == 0)
+                (type, similarity) = (previousType, previousSimilarity);
+        }
+        return new(hash, type, similarity);
+    }
+
+    private static (CursorType, double) BestMatch(ulong hash, ulong[][] templates, ulong mask)
+    {
+        CursorType type = CursorType.None;
+        double similarity = 0;
+        for (int i = 0; i < templates.Length; i++)
+        {
+            foreach (ulong template in templates[i])
             {
-                double sim = ImageHashing.Similarity(cursorHash, imageHashes[i][j]);
-                if (sim > 80 && sim > similarity)
+                double sim = ImageHashing.Similarity(hash & mask, template & mask);
+                if (sim > MinimumSimilarity && sim > similarity)
                 {
-                    index = i;
+                    type = (CursorType)i;
                     similarity = sim;
                 }
             }
         }
 
-        classification = (CursorType)index;
-        Debug.WriteLine($"[CursorClassifier.Classify] {cursorHash} - {classification.ToString()} - {similarity}");
+        return (type, similarity);
     }
 }

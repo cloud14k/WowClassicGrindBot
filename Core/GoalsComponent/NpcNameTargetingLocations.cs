@@ -58,22 +58,35 @@ public sealed class NpcNameTargetingLocations
             if (corpses && seen.Add(belowName)) yield return belowName;
         }
 
-        foreach (NpcPosition npc in names)
+        // Try each near offset across all corpses before probing farther down.
+        if (corpses)
         {
             foreach (Point offset in FindBy)
-            {
-                Point p = npc.ClickPoint;
-                p.Offset(offset);
-                if (seen.Add(p)) yield return p;
-
-                // The name width and the configured Y offset are already in screen pixels.
-                if (offset.X != 0) continue;
-                int halfWidth = npc.Rect.Width / 2;
-                Point left = new(p.X - halfWidth, p.Y);
-                Point right = new(p.X + halfWidth, p.Y);
-                if (seen.Add(left)) yield return left;
-                if (seen.Add(right)) yield return right;
-            }
+            foreach (NpcPosition npc in names)
+            foreach (Point p in SearchOffset(npc, offset, seen))
+                yield return p;
         }
+        else
+        {
+            foreach (NpcPosition npc in names)
+            foreach (Point offset in FindBy)
+            foreach (Point p in SearchOffset(npc, offset, seen))
+                yield return p;
+        }
+    }
+
+    private static IEnumerable<Point> SearchOffset(NpcPosition npc, Point offset, HashSet<Point> seen)
+    {
+        Point p = npc.ClickPoint;
+        p.Offset(offset);
+        if (seen.Add(p)) yield return p;
+
+        // The name width and the configured Y offset are already in screen pixels.
+        if (offset.X != 0) yield break;
+        int halfWidth = npc.Rect.Width / 2;
+        Point left = new(p.X - halfWidth, p.Y);
+        Point right = new(p.X + halfWidth, p.Y);
+        if (seen.Add(left)) yield return left;
+        if (seen.Add(right)) yield return right;
     }
 }
