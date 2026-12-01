@@ -302,6 +302,22 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
     public UnitClassification MouseOverClassification => (UnitClassification)(reader.GetInt(85) % 100);
     public int MouseOverId => reader.GetInt(86);
     public int MouseOverGuid => reader.GetInt(87);
+    public (int? Min, int? Max) MouseOverRange
+    {
+        get
+        {
+            if (reader.Data.Length < FrameConfigMeta.CellCountWithMouseOverRange)
+                return default;
+
+            int encoded = reader.GetInt(117);
+            if ((uint)encoded > 999999)
+                return default;
+
+            int lower = encoded % 1000 - 1;
+            int upper = encoded / 1000 - 1;
+            return (lower >= 0 ? lower : null, upper >= 0 ? upper : null);
+        }
+    }
 
     public int FocusHealthMax() => IsRestrictedCell(89) || IsRestrictedCell(90) ? 100 : reader.GetInt(89);
     public int FocusHealthCurrent() => IsRestrictedCell(89) || IsRestrictedCell(90) ? 100 : reader.GetInt(90);

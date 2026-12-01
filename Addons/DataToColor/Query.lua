@@ -515,6 +515,18 @@ function DataToColor:getRange()
     return (max or 0) * 1000 + (min or 0)
 end
 
+function DataToColor:getMouseOverRange()
+    local ok, min, max = pcall(Range.GetRange, Range, DataToColor.C.unitmouseover)
+    if not ok or (issecretvalue and (issecretvalue(min) or issecretvalue(max))) then
+        return 0
+    end
+
+    -- Offset each bound so nil has its own representation, distinct from zero yards.
+    local lower = min and min >= 0 and min <= 998 and floor(min) + 1 or 0
+    local upper = max and max >= 0 and max <= 998 and math.ceil(max) + 1 or 0
+    return upper * 1000 + lower
+end
+
 
 local offsetEnumPowerType = 2
 function DataToColor:populateActionbarCost(slot)

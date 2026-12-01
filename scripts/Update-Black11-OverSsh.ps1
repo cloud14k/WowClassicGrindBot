@@ -69,8 +69,8 @@ try {
             -p:PublishSingleFile=false -p:PublishTrimmed=false -o $publishDirectory
         if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE." }
     }
-    if (-not (Test-Path -LiteralPath (Join-Path $publishDirectory 'espidf.exe') -PathType Leaf)) {
-        throw "Published output is missing espidf.exe: $publishDirectory"
+    if (-not (Test-Path -LiteralPath (Join-Path $publishDirectory 'black11.exe') -PathType Leaf)) {
+        throw "Published output is missing black11.exe: $publishDirectory"
     }
 
     $manifest = [Collections.Generic.List[object]]::new()
@@ -86,8 +86,8 @@ try {
             Hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
         })
     }
-    if (-not ($manifest | Where-Object Path -eq 'espidf.exe')) {
-        throw 'The sync manifest does not include espidf.exe.'
+    if (-not ($manifest | Where-Object Path -eq 'black11.exe')) {
+        throw 'The sync manifest does not include black11.exe.'
     }
     $manifest | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $localManifest -Encoding UTF8
 

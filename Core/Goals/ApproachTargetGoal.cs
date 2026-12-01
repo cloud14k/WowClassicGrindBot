@@ -19,43 +19,10 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
     private const double MAX_APPROACH_DURATION_MS = 15_000; // max time to chase to pull
     private const double MIN_TIME_TILL_IDLE = 2000;
 
-    // Spacing between tab-probes for a closer target. The TargetNearestTarget
-    // key cooldown alone let this re-tab every 400ms for the whole approach.
     private const double NEAREST_PROBE_INTERVAL_MS = 3000;
-
-    // The addon needs a few frames after the tab lands before the range cells
-    // describe the new unit rather than the old one.
-    private const double NEAREST_PROBE_SETTLE_MS = 300;
-
-    private const double SWAP_BACK_TIMEOUT_MS = 300;
+    private const int NEAREST_PROBE_SETTLE_MS = 300;
     private const int SWAP_BACK_MAX_ATTEMPTS = 2;
-
-    /// <summary>
-    /// Yards the tab-target must beat the current one by before the swap is
-    /// worth it. A bare "closer" comparison flip-flops between two mobs at
-    /// similar distance, because MinRange is a coarse bucket that jitters and
-    /// because the baseline it is compared against is captured one settle
-    /// window before the reading. The player keeps closing on the initial
-    /// target during that window - at run speed roughly
-    /// NEAREST_PROBE_SETTLE_MS * 7yd/s - so the baseline reads too far and
-    /// every probe leans towards switching. This margin has to cover both.
-    /// </summary>
-    private const int NEAREST_PROBE_MIN_GAIN = 5;
-
-    /// <summary>
-    /// How long a mob stays "the one we just walked away from". Long enough to
-    /// outlast a whole approach so the two candidates cannot trade places every
-    /// time the goal re-enters, short enough that a genuinely new situation is
-    /// judged on its own merits.
-    /// </summary>
-    private const double ABANDONED_GUID_TTL_MS = 20_000;
-
-    private enum CloserTargetProbe
-    {
-        Idle,
-        Settling,
-        SwappingBack
-    }
+    private const int STOP_ATTACK_TIMEOUT_MS = 250;
 
     public override float Cost => 8f;
 
@@ -71,6 +38,7 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
     private readonly CombatLog combatLog;
     private readonly ApproachExecutor approachExecutor;
     private readonly bool selectedTargetOnly;
+    private readonly NpcNameTargeting? npcNameTargeting;
 
     private long approachStart;
     private int timeoutAttempts;
@@ -82,22 +50,8 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
     private int initialTargetGuid;
     private float initialMinRange;
 
-    private CloserTargetProbe probe;
-
-    /// <summary>
-    /// A probe holds a different unit than the one being approached, so anything
-    /// keyed off the target's range reads the wrong mob until it resolves. The
-    /// old blocking version never exposed that window.
-    /// </summary>
-    private bool ProbeInFlight => probe != CloserTargetProbe.Idle;
-
-    private double probeDeadline;
+    private bool mouseChase;
     private double nextNearestProbeTime;
-    private int probeInitialMinRange;
-    private int swapBackAttempts;
-
-    private int probeAbandonedGuid;
-    private long probeAbandonedAt;
 
     private double ApproachDurationMs => GetElapsedTime(approachStart).TotalMilliseconds;
 
@@ -108,7 +62,8 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         IBlacklist blacklist,
         IMountHandler mountHandler,
         CombatLog combatLog,
-        ApproachExecutor approachExecutor, bool selectedTargetOnly = true)
+        ApproachExecutor approachExecutor, bool selectedTargetOnly = false,
+        NpcNameTargeting? npcNameTargeting = null)
         : base(nameof(ApproachTargetGoal))
     {
         this.logger = logger;
@@ -125,6 +80,7 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         this.combatLog = combatLog;
         this.approachExecutor = approachExecutor;
         this.selectedTargetOnly = selectedTargetOnly;
+        this.npcNameTargeting = npcNameTargeting;
 
         AddPrecondition(GoapKey.hastarget, true);
         AddPrecondition(GoapKey.targetisalive, true);
@@ -139,7 +95,8 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         if (e.GetType() == typeof(ResumeEvent))
         {
             approachStart = GetTimestamp();
-            probe = CloserTargetProbe.Idle;
+            mouseChase &= bits.Target_Alive() && playerReader.TargetGuid == initialTargetGuid;
+            nextNearestProbeTime = 0;
             approachExecutor.ResetForNewChase();
             ResetStuckTracking();
             timeoutAttempts = 0;
@@ -148,9 +105,10 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
 
     public override void OnEnter()
     {
-        initialTargetGuid = initialTargetGuid == playerReader.TargetGuid
-            ? -1
-            : playerReader.TargetGuid;
+        initialTargetGuid = playerReader.TargetGuid;
+        mouseChase = !selectedTargetOnly && npcNameTargeting?.TakeMouseTarget(initialTargetGuid) == true;
+        if (mouseChase)
+            logger.LogDebug("Starting approach for mouse target {Guid}", initialTargetGuid);
 
         initialMinRange = playerReader.MinRange();
 
@@ -159,7 +117,6 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         approachExecutor.ResetForNewChase();
         ResetStuckTracking();
 
-        probe = CloserTargetProbe.Idle;
         nextNearestProbeTime = 0;
     }
 
@@ -173,8 +130,8 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         wait.Update();
 
         bool inCombat = combatLog.PlayerOrPetCombat();
-        if (inCombat)
-            probe = CloserTargetProbe.Idle;
+        if (inCombat || !bits.Target_Alive() || playerReader.TargetGuid != initialTargetGuid)
+            mouseChase = false;
 
         if (!bits.Target_Alive())
             return;
@@ -217,7 +174,13 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         }
 
         bool arrived = playerReader.WithInCombatRange();
-        if (!ProbeInFlight && approachExecutor.TryPress(arrived))
+        if (!arrived && CanProbeCloserTarget())
+        {
+            ProbeCloserTarget();
+            return;
+        }
+
+        if (approachExecutor.TryPress(arrived))
             approachPressed = true;
 
         if (!inCombat && !arrived)
@@ -229,11 +192,11 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
 
     private void NonCombatApproach()
     {
-        if (bits.Moving() || ProbeInFlight)
+        if (bits.Moving())
         {
             stationarySince = 0;
         }
-        else if (approachPressed && !ProbeInFlight)
+        else if (approachPressed)
         {
             if (stationarySince == 0)
                 stationarySince = GetTimestamp();
@@ -281,13 +244,7 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
             }
         }
 
-        if (!selectedTargetOnly && UpdateCloserTargetProbe())
-        {
-            return;
-        }
-
-        if (!ProbeInFlight &&
-            ApproachDurationMs > MIN_TIME_TILL_IDLE &&
+        if (ApproachDurationMs > MIN_TIME_TILL_IDLE &&
             initialMinRange < playerReader.MinRange())
         {
             Log($"Going away from the target! {initialMinRange} < {playerReader.MinRange()}");
@@ -303,161 +260,109 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         approachPressed = false;
     }
 
-    /// <summary>
-    /// Tab for a closer target, spread across ticks instead of blocking the loop.
-    /// A keypress and the addon frame that reflects it are several frames apart,
-    /// so each step arms a deadline and a later Update picks it up. Nothing here
-    /// waits.
-    /// </summary>
-    /// <returns>True when the caller should give up the rest of this tick.</returns>
-    private bool UpdateCloserTargetProbe()
+    private bool CanProbeCloserTarget() =>
+        mouseChase &&
+        ApproachDurationMs >= nextNearestProbeTime &&
+        !input.TargetNearestTarget.OnCooldown() &&
+        !ProbeInterrupted() && !bits.Target_Combat() &&
+        !playerReader.WithInPullRange();
+
+    private bool ProbeInterrupted() =>
+        combatLog.PlayerOrPetCombat() ||
+        playerReader.IsCasting() || bits.Dead() || bits.GameMenuWindowShown();
+
+    private bool CanUseProbeResult() => !ProbeInterrupted() && !bits.Any_AutoAttack();
+
+    private void ProbeCloserTarget()
     {
-        if (probe == CloserTargetProbe.Settling)
+        nextNearestProbeTime = ApproachDurationMs + NEAREST_PROBE_INTERVAL_MS;
+        int originalGuid = initialTargetGuid;
+        if (bits.Any_AutoAttack())
         {
-            return ApproachDurationMs >= probeDeadline && JudgeCloserTarget();
+            input.PressStopAttack();
+            wait.Until(STOP_ATTACK_TIMEOUT_MS, () => !bits.Any_AutoAttack() || ProbeInterrupted());
+            if (!CanUseProbeResult())
+            {
+                logger.LogDebug("Tab probe skipped because attack remained active for mouse target {Guid}", originalGuid);
+                return;
+            }
         }
 
-        if (probe == CloserTargetProbe.SwappingBack)
+        if (!CanUseProbeResult() || !bits.Target_Alive() || !HasTarget(originalGuid) ||
+            playerReader.WithInPullRange() || playerReader.WithInCombatRange())
+            return;
+
+        int originalMin = playerReader.MinRange();
+        float speed = playerReader.RunSpeed;
+        bool moving = bits.Moving();
+        long sampledAt = GetTimestamp();
+        // Resolve the candidate before GOAP can pull the temporary target.
+        input.PressNearestTarget();
+        logger.LogDebug("Checking for a closer target with Tab. Current target {Guid}, minimum range {MinRange} yards",
+            originalGuid, originalMin);
+        wait.Until(NEAREST_PROBE_SETTLE_MS, () => !CanUseProbeResult() ||
+            (bits.Target() && playerReader.TargetGuid > 0 && playerReader.TargetGuid != originalGuid));
+
+        if (!CanUseProbeResult() || HasTarget(originalGuid))
+            return;
+
+        // Give the addon one more frame to settle the candidate's range.
+        if (bits.Target() && wait.Update(NEAREST_PROBE_SETTLE_MS) && CanUseProbeResult())
         {
-            if (ApproachDurationMs >= probeDeadline)
+            int candidateGuid = playerReader.TargetGuid;
+            int candidateMin = playerReader.MinRange();
+            int candidateMax = playerReader.MaxRange();
+            // Allow for the distance closed on the original target since its range was sampled.
+            double movementAllowance = 0;
+            if (moving || bits.Moving())
             {
-                ResolveSwapBack();
+                movementAllowance = speed > 0
+                    ? Math.Ceiling(speed * GetElapsedTime(sampledAt).TotalSeconds)
+                    : double.PositiveInfinity;
             }
 
-            return false;
+            if (candidateGuid > 0 && candidateGuid != originalGuid && bits.Target_Alive() &&
+                bits.Target_Hostile() && !targetBlacklist.Is() &&
+                candidateMax > 0 && candidateMax + movementAllowance <= originalMin &&
+                candidateMin <= candidateMax && candidateMin < originalMin &&
+                HasTarget(candidateGuid))
+            {
+                stopMoving.Stop();
+                initialTargetGuid = candidateGuid;
+                initialMinRange = candidateMin;
+                approachExecutor.ResetForNewChase();
+                ResetStuckTracking();
+                logger.LogInformation("Chase target changed from {PreviousGuid} to {TargetGuid}: {MinRange}–{MaxRange} vs {PreviousMinRange}+ yards",
+                    originalGuid, candidateGuid, candidateMin, candidateMax, originalMin);
+                return;
+            }
+            logger.LogDebug("Tab candidate {Guid} at {MinRange}–{MaxRange} yards rejected; restoring {OriginalGuid}",
+                candidateGuid, candidateMin, candidateMax, originalGuid);
         }
 
-        if (!CanStartCloserTargetProbe())
+        RestoreChaseTarget(originalGuid);
+    }
+
+    private bool HasTarget(int guid) => bits.Target() && playerReader.TargetGuid == guid;
+
+    private void RestoreChaseTarget(int originalGuid)
+    {
+        for (int attempt = 0; attempt < SWAP_BACK_MAX_ATTEMPTS; attempt++)
         {
-            return false;
+            if (!CanUseProbeResult() || HasTarget(originalGuid))
+                return;
+
+            input.PressLastTarget();
+            wait.Until(NEAREST_PROBE_SETTLE_MS, () => HasTarget(originalGuid) || !CanUseProbeResult());
         }
 
-        probeInitialMinRange = playerReader.MinRange();
-
-        input.PressNearestTarget();
-
-        probe = CloserTargetProbe.Settling;
-        probeDeadline = ApproachDurationMs + NEAREST_PROBE_SETTLE_MS;
-        nextNearestProbeTime = ApproachDurationMs + NEAREST_PROBE_INTERVAL_MS;
-
-        return false;
-    }
-
-    private bool CanStartCloserTargetProbe()
-    {
-        return playerReader.TargetGuid == initialTargetGuid &&
-            !playerReader.IsInMeleeRange() &&
-            ApproachDurationMs >= nextNearestProbeTime &&
-            !input.TargetNearestTarget.OnCooldown() &&
-            // Inside pull range the chase is over and a swap is all downside.
-            // Tab-targeting with an auto attack running engages whatever it
-            // lands on: Auto Shot fires the moment the new target is acquired,
-            // so even switching straight back leaves a second mob pulled and
-            // inbound. Beyond that, a warrior reaches charge range long before
-            // melee, so the plan flips between this goal and PullTargetGoal and
-            // every re-entry re-arms the probe - trading targets there is how
-            // the bot closes on two mobs and pulls neither. Out of pull range
-            // the swap costs nothing, and that is where a closer target is
-            // worth finding.
-            !playerReader.WithInPullRange();
-    }
-
-    private bool JudgeCloserTarget()
-    {
-        probe = CloserTargetProbe.Idle;
-
-        // The tab landed back on the same unit, or on nothing at all.
-        if (!bits.Target() || playerReader.TargetGuid == initialTargetGuid)
-        {
-            return false;
-        }
-
-        if (targetBlacklist.Is())
-        {
-            logger.LogWarning("Losing the target due blacklist!");
-            return true;
-        }
-
-        // The mob we just walked away from. Without this the two candidates
-        // trade places on every re-entry: switch to B, re-enter, tab back to A,
-        // switch to A, re-enter, tab back to B - closing on both, pulling
-        // neither.
-        if (RecentlyAbandoned(playerReader.TargetGuid))
-        {
-            SwapBackToInitial();
-            return false;
-        }
-
-        if (playerReader.MinRange() + NEAREST_PROBE_MIN_GAIN <= probeInitialMinRange)
-        {
-            logger.LogWarning("Found a closer target! {MinRange} + {MinGain} <= {InitialTargetMinRange}",
-                playerReader.MinRange(), NEAREST_PROBE_MIN_GAIN, probeInitialMinRange);
-
-            Abandon(initialTargetGuid);
-
-            initialMinRange = playerReader.MinRange();
-
-            return false;
-        }
-
-        logger.LogWarning("Stick to initial target!");
-
-        Abandon(playerReader.TargetGuid);
-        SwapBackToInitial();
-
-        return false;
-    }
-
-    private void SwapBackToInitial()
-    {
-        swapBackAttempts = 0;
-        PressLastTargetAndArm();
-    }
-
-    private void Abandon(int guid)
-    {
-        probeAbandonedGuid = guid;
-        probeAbandonedAt = GetTimestamp();
-    }
-
-    private bool RecentlyAbandoned(int guid)
-    {
-        return guid == probeAbandonedGuid &&
-            GetElapsedTime(probeAbandonedAt).TotalMilliseconds < ABANDONED_GUID_TTL_MS;
-    }
-
-    private void PressLastTargetAndArm()
-    {
-        input.PressLastTarget();
-
-        swapBackAttempts++;
-
-        probe = CloserTargetProbe.SwappingBack;
-        probeDeadline = ApproachDurationMs + SWAP_BACK_TIMEOUT_MS;
-    }
-
-    private void ResolveSwapBack()
-    {
-        probe = CloserTargetProbe.Idle;
-
-        if (playerReader.TargetGuid == initialTargetGuid)
-        {
-            // Back on the original. Retire the probe for the rest of this
-            // approach - the start guard keys off initialTargetGuid, so -1
-            // stops it re-firing.
-            initialTargetGuid = -1;
+        if (!CanUseProbeResult() || HasTarget(originalGuid) || !bits.Target())
             return;
-        }
 
-        if (swapBackAttempts < SWAP_BACK_MAX_ATTEMPTS)
-        {
-            PressLastTargetAndArm();
-            return;
-        }
-
-        // Out of attempts and still holding the farther unit. Retire the probe
-        // rather than tab back and forth for the rest of the approach.
-        initialTargetGuid = -1;
+        input.PressClearTarget();
+        wait.Update();
+        if (bits.Target() && CanUseProbeResult() && !HasTarget(originalGuid))
+            throw new TargetClearFailedException($"Could not restore chase target {originalGuid} or clear the rejected Tab target.");
     }
 
     private void RandomJump()

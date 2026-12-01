@@ -441,15 +441,12 @@ internal static class Test_GoalLiveness
         StopMoving stop = new(f.ProcessInput, f.Player, session, f.Bits);
         ApproachExecutor executor = new(f.Input, f.Wait, f.Bits, f.Player, new(f.Input, f.Player));
         ApproachTargetGoal goal = new(NullLogger<ApproachTargetGoal>.Instance,
-            f.Input, f.Wait, f.Player, f.Bits, stop, null, new NoBlacklist(), new NoMount(), f.CombatLog, executor);
-        Assert((bool)Get(goal, "selectedTargetOnly"),
-            "Approach retains its selected target instead of probing with Tab");
+            f.Input, f.Wait, f.Player, f.Bits, stop, null, new NoBlacklist(), new NoMount(),
+            f.CombatLog, executor, selectedTargetOnly: true);
         goal.OnEnter();
-        Type probe = typeof(ApproachTargetGoal).GetNestedType("CloserTargetProbe", BindingFlags.NonPublic);
-        Set(goal, "probe", Enum.Parse(probe, "Settling"));
         goal.Update();
         Assert(f.Backend.Pressed.Contains(ConsoleKey.F3) && !f.Backend.Pressed.Contains(ConsoleKey.Delete) &&
-            Get(goal, "probe").ToString() == "Idle",
+            !f.Backend.Pressed.Contains(ConsoleKey.Tab),
             "An attacker without the target combat flag remains selected while approaching");
         f.Provider.Data[8] |= 1 << 1;
         f.Bits.Update(f.Provider);

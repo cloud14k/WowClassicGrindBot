@@ -1,8 +1,7 @@
 {
   "ClassName": "Hunter",
   "Blacklist": [
-    "Greater Barrens Kodo",
-    "Barrens Kodo",
+    "Greater Barrens Kodo",    
     "Wooly Kodo"
   ],
   "PathFilename": "_pack\\1-20\\Draenei\\9-10_Azuremyst Isle.json",

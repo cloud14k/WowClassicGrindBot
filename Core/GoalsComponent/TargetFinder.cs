@@ -34,7 +34,6 @@ public sealed class TargetFinder
     public void Reset()
     {
         npcNameTargeting.ChangeNpcType(NpcNames.None);
-        npcNameTargeting.Reset();
     }
 
     public bool Search(
@@ -54,6 +53,9 @@ public sealed class TargetFinder
         if (ElapsedMs < waitMs)
             return bits.Target();
 
+        if (!bits.Target())
+            npcNameTargeting.ClearMouseTarget();
+
         if (!input.TargetNearestTarget.OnCooldown())
         {
             lastActive = DateTime.UtcNow;
@@ -70,16 +72,17 @@ public sealed class TargetFinder
             if (token.IsCancellationRequested)
                 return false;
 
-            if (npcNameTargeting.FoundAny() &&
-                !input.IsKeyDown(input.TurnLeftKey) &&
-                !input.IsKeyDown(input.TurnRightKey))
+            if (npcNameTargeting.FoundAny() && !StopMouseSearch())
             {
                 lastActive = DateTime.UtcNow;
-                return npcNameTargeting.AcquireNonBlacklisted(token);
+                return npcNameTargeting.AcquireNonBlacklisted(token, StopMouseSearch);
             }
         }
 
         return bits.Target();
     }
+
+    private bool StopMouseSearch() => bits.Target() || bits.Combat() ||
+        input.IsKeyDown(input.TurnLeftKey) || input.IsKeyDown(input.TurnRightKey);
 
 }

@@ -11,4 +11,6 @@ internal sealed class MockMouseOverReader : IMouseOverReader
     public int MouseOverId => 0;
 
     public int MouseOverGuid => 0;
+
+    public (int? Min, int? Max) MouseOverRange => default;
 }

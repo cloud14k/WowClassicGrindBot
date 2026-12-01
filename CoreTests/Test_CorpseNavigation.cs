@@ -39,6 +39,8 @@ internal static class Test_CorpseNavigation
         CursorHashUsesEveryPixel();
         ForeverCursorHashes();
         CursorSearchPoints();
+        MouseTargetPrefersCloserRange(f.Base);
+        Test_ProbeBarReader.MouseOverFrameLayout();
         SlowApproach(f);
         KillCreditHandoff(f);
         EmptyMeshRoute(f);
@@ -294,6 +296,147 @@ internal static class Test_CorpseNavigation
             "Cursor search checks near offsets of later corpses before deep offsets");
         Check(new Point[] { new(x, y), new(x - 15, y), new(x + 15, y), new(x - 40, y), new(x + 40, y) }
             .All(points.Contains), "Cursor search covers configured offsets and both nameplate edges at screen scale");
+    }
+
+    private static void MouseTargetPrefersCloserRange(Test_CombatRecovery.Fixture fixture)
+    {
+        using FakeScreen screen = new();
+        using NpcResetEvent reset = new();
+        NpcNameFinder finder = new(NullLogger.Instance, screen, reset, new EmptySegments());
+        NpcPosition far = new(new Rectangle(15, 35, 10, 5), 0, 0);
+        NpcPosition near = new(new Rectangle(65, 30, 10, 5), 0, 0);
+        typeof(NpcNameFinder).GetProperty(nameof(NpcNameFinder.Npcs)).SetValue(finder,
+            new ArraySegment<NpcPosition>([far, near]));
+        NpcNameTargetingLocations locations = new(finder) { Targeting = [new(0, 0), new(1, 0)] };
+        const int farGuid = 101;
+        const int nearGuid = 202;
+        int farRange = 36031; // 30–35 yards
+        int nearRange = 11006; // 5–10 yards
+        bool changeOnConfirmation = false;
+        List<int> probed = [];
+        List<int> interacted = [];
+        TestMouseInput input = new(p =>
+        {
+            int guid = p == far.ClickPoint ? farGuid : p.X == near.ClickPoint.X + 1 ? nearGuid : 0;
+            if (changeOnConfirmation && guid == nearGuid && probed.Contains(nearGuid))
+                guid = farGuid;
+            probed.Add(guid);
+            fixture.Provider.Data[86] = guid;
+            fixture.Provider.Data[87] = guid;
+            fixture.Provider.Data[117] = guid == farGuid ? farRange : guid == nearGuid ? nearRange : 0;
+            fixture.FrameReady.Set();
+            return true;
+        }, () =>
+        {
+            int guid = fixture.Player.MouseOverGuid;
+            interacted.Add(guid);
+            fixture.Provider.Data[57] = guid;
+            fixture.FrameReady.Set();
+        });
+        using NpcNameTargeting targeting = new(NullLogger<NpcNameTargeting>.Instance,
+            screen, finder, locations, input, fixture.Player, new NoBlacklist(), fixture.Wait,
+            new MockGameMenuWindowShown(), fixture.Player);
+        Set(targeting, "sampleTargetCursor", (Func<(bool, CursorSample)>)(() =>
+            (true, new CursorSample(0, CursorType.Kill, 100))));
+
+        Check(targeting.AcquireNonBlacklisted(default, () => false) &&
+            probed.SequenceEqual([farGuid, 0, nearGuid, nearGuid]) && interacted.SequenceEqual([nearGuid]),
+            "One mouse sweep finds a near mob on a later offset and interacts with it instead of the first far mob");
+        TabChecksMouseChase(fixture, targeting, nearGuid);
+
+        farRange = 101; // 100 yards or farther, with no upper bound
+        nearRange = 101046; // 45–100 yards
+        probed.Clear();
+        interacted.Clear();
+        Check(targeting.AcquireNonBlacklisted(default, () => false) && interacted.SequenceEqual([nearGuid]),
+            "Distance comparison preserves the far mob's lower bound when its upper bound is unavailable");
+
+        changeOnConfirmation = true;
+        probed.Clear();
+        interacted.Clear();
+        Check(!targeting.AcquireNonBlacklisted(default, () => false) && interacted.Count == 0,
+            "A changed mouseover GUID during confirmation cancels the interaction");
+
+        probed.Clear();
+        Check(!targeting.AcquireNonBlacklisted(default, () => probed.Count > 0) && interacted.Count == 0,
+            "A stop condition raised during the sweep cancels the interaction");
+
+        using NullAddonDataProvider legacy = new(FrameConfigMeta.LegacyCellCount);
+        legacy.Data[117] = 36031; // In the old format, this is the frame clock.
+        PlayerReader legacyReader = new(legacy, null, null, new AddonBits(), new SpellInRange(), new Stance());
+        Check(legacyReader.MouseOverRange == (null, null),
+            "Legacy frame time is never mistaken for a mouseover distance");
+        fixture.Reset();
+    }
+
+    private static void TabChecksMouseChase(Test_CombatRecovery.Fixture fixture, NpcNameTargeting targeting, int originalGuid)
+    {
+        const int candidateGuid = 303;
+        fixture.Provider.Data[46] = (int)UnitClass.Rogue * 100;
+        fixture.Config.Approach.ConsoleKey = ConsoleKey.F3;
+        fixture.Config.TargetLastTarget.ConsoleKey = ConsoleKey.F4;
+        fixture.Config.StopAttack.ConsoleKey = ConsoleKey.F6;
+        SelectTarget(originalGuid, 35030);
+        using SharedLib.CancellationTokenSource<GoapAgent> session = new();
+        using StopMoving stop = new(fixture.ProcessInput, fixture.Player, session, fixture.Bits);
+        var approach = new ApproachExecutor(fixture.Input, fixture.Wait, fixture.Bits, fixture.Player,
+            new(fixture.Input, fixture.Player));
+        var goal = new ApproachTargetGoal(NullLogger<ApproachTargetGoal>.Instance, fixture.Input, fixture.Wait,
+            fixture.Player, fixture.Bits, stop, null, new NoBlacklist(), null, fixture.CombatLog,
+            approach, npcNameTargeting: targeting);
+        int candidateRange = 45040;
+        fixture.Backend.OnPress = key =>
+        {
+            if (key == ConsoleKey.Tab) SelectTarget(candidateGuid, candidateRange);
+            if (key == ConsoleKey.F4) SelectTarget(originalGuid, 35030);
+        };
+        fixture.Backend.Pressed.Clear();
+        goal.OnEnter();
+        goal.Update();
+        Check(fixture.Backend.Pressed.Contains(ConsoleKey.Tab) && fixture.Player.TargetGuid == originalGuid &&
+            fixture.Backend.Pressed.Contains(ConsoleKey.F4) && !fixture.Backend.Pressed.Contains(ConsoleKey.F3),
+            "The first Tab probe rejects a farther candidate before an approach can start auto attack");
+        goal.Update();
+        Check(fixture.Backend.Pressed.Contains(ConsoleKey.F3) &&
+            fixture.Backend.Pressed.Count(key => key == ConsoleKey.Tab) == 1,
+            "The original chase continues between Tab checks");
+
+        Set(goal, "nextNearestProbeTime", 0d);
+        fixture.Provider.Data[8] |= 1 << 16;
+        fixture.Bits.Update(fixture.Provider);
+        goal.Update();
+        Check(fixture.Backend.Pressed.Contains(ConsoleKey.F6) &&
+            fixture.Backend.Pressed.Count(key => key == ConsoleKey.Tab) == 1,
+            "Tab does not fire when Auto Shot remains active after Stop Attack");
+
+        fixture.Provider.Data[8] &= ~(1 << 16);
+        fixture.Provider.Data[9] |= 1 << 22;
+        fixture.Provider.Data[111] = 700000;
+        fixture.Bits.Update(fixture.Provider);
+        fixture.Backend.Pressed.Clear();
+        candidateRange = 10005;
+        Set(goal, "nextNearestProbeTime", 0d);
+        goal.Update();
+        Check(fixture.Player.TargetGuid == candidateGuid && fixture.Backend.Pressed.Contains(ConsoleKey.Tab) &&
+            !fixture.Backend.Pressed.Contains(ConsoleKey.F4),
+            "A 5–10 yard Tab candidate replaces a 30–35 yard mouse target while moving");
+        fixture.Backend.OnPress = _ => { };
+
+        void SelectTarget(int guid, int range)
+        {
+            fixture.SetTarget(guid, true, false);
+            fixture.Provider.Data[8] &= ~(1 << 14);
+            fixture.Provider.Data[49] = range;
+            fixture.Bits.Update(fixture.Provider);
+        }
+    }
+
+    private sealed class TestMouseInput(Func<Point, bool> move, Action interact) : IMouseInput
+    {
+        public bool SetCursorPos(Point point) => move(point);
+        public void InteractMouseOver(CancellationToken token) => interact();
+        public void LeftClick(Point point) => throw new NotSupportedException();
+        public bool RightClick(Point point) => throw new NotSupportedException();
     }
 
     private static void SlowApproach(Fixture f)

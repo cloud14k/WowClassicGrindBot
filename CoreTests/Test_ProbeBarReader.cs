@@ -402,13 +402,28 @@ internal static class Test_ProbeBarReader
         Check(capture.Observation?.Pet == null, "Pet reappearance must settle again");
     }
 
-    private static void TargetIdentity(Image<Bgra32> image, ProbeLayout layout)
+    internal static void MouseOverFrameLayout()
     {
-        DataFrame[] frames = new DataFrame[119];
+        using Image<Bgra32> image = new(200, 100);
+        ProbeLayout layout = new(new(25, 10, 100, 1), new(25, 35, 100, 1), new(25, 60, 100, 1));
+        foreach (Rectangle bar in new[] { layout.Health, layout.Power, layout.Target })
+        {
+            image[bar.Left - 1, bar.Y] = new Bgra32(212, 18, 179);
+            image[bar.Right, bar.Y] = new Bgra32(10, 212, 194);
+            for (int x = bar.Left; x < bar.Right; x++) image[x, bar.Y] = new Bgra32(31, 31, 31);
+        }
+        TargetIdentity(image, layout, FrameConfigMeta.CellCountWithMouseOverRange);
+        Console.WriteLine("PASS: Target identity works with the new mouseover range frame layout");
+    }
+
+    private static void TargetIdentity(Image<Bgra32> image, ProbeLayout layout, int cellCount = FrameConfigMeta.LegacyCellCount)
+    {
+        DataFrame[] frames = new DataFrame[cellCount];
+        int sentinel = frames.Length - 1;
         for (int i = 0; i < frames.Length; i++) frames[i] = new DataFrame(i, i, 0);
         void Write(int cell, int value) => image[cell, 0] = new Bgra32((byte)(value >> 16), (byte)(value >> 8), (byte)value, 255);
         Write(0, 0);
-        Write(118, 2000001);
+        Write(sentinel, 2000001);
         Write(8, 1 << 17);
         Write(57, 123);
         for (int x = layout.Target.Left; x < layout.Target.Right; x++)
@@ -436,7 +451,7 @@ internal static class Test_ProbeBarReader
         Check(capture.Observation?.Target == null && capture.Observation?.TargetGuid == null,
             "no target never exposes an old bar");
         Write(8, 1 << 17);
-        Write(118, 0);
+        Write(sentinel, 0);
         capture.Update(image, frames);
         Check(capture.Observation?.Target == null, "invalid addon frame does not establish identity");
     }

@@ -147,15 +147,16 @@ public sealed class ProbeCapture
     }
 
     private static bool ReadPetPresence(Image<Bgra32> image, ReadOnlySpan<DataFrame> frames) =>
-        frames.Length >= 119 && frames[0].Index == 0 && frames[8].Index == 8 && frames[^1].Index == 118 &&
+        FrameConfigMeta.SupportsCellCount(frames.Length) && frames[0].Index == 0 &&
+        frames[8].Index == 8 && frames[^1].Index == frames.Length - 1 &&
         ReadCell(image, frames[0], out int first) && first == 0 &&
         ReadCell(image, frames[^1], out int last) && last == 2000001 &&
         ReadCell(image, frames[8], out int bits) && (bits & (1 << 6)) != 0;
 
     private static int? ReadTargetIdentity(Image<Bgra32> image, ReadOnlySpan<DataFrame> frames)
     {
-        if (frames.Length < 119 || frames[0].Index != 0 || frames[8].Index != 8 ||
-            frames[57].Index != 57 || frames[^1].Index != 118) return null;
+        if (!FrameConfigMeta.SupportsCellCount(frames.Length) || frames[0].Index != 0 || frames[8].Index != 8 ||
+            frames[57].Index != 57 || frames[^1].Index != frames.Length - 1) return null;
         if (!ReadCell(image, frames[0], out int first) || first != 0 ||
             !ReadCell(image, frames[^1], out int last) || last != 2000001 ||
             !ReadCell(image, frames[8], out int bits) || (bits & (1 << 17)) == 0 ||

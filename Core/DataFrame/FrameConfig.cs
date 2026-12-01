@@ -11,6 +11,12 @@ namespace Core;
 
 public static class FrameConfigMeta
 {
+    public const int LegacyCellCount = 119;
+    public const int CellCountWithMouseOverRange = 120;
+
+    public static bool SupportsCellCount(int count) =>
+        count is LegacyCellCount or CellCountWithMouseOverRange;
+
     // Version 5 stores coordinates derived from the addon's frame geometry.
     // Version 4 could contain coordinates inferred from obstructed pixels.
     public const int Version = 6;

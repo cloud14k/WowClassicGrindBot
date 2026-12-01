@@ -5,7 +5,7 @@
 -- Trigger between emitting game data and frame location data
 local SETUP_SEQUENCE = false
 -- Total number of data frames generated
-local NUMBER_OF_FRAMES = 119
+local NUMBER_OF_FRAMES = 120
 -- Set number of pixel rows
 local FRAME_ROWS = 1
 -- Size of data squares in px. Varies based on rounding errors as well as dimension size. Use as a guideline, but not 100% accurate.
@@ -1545,7 +1545,9 @@ function DataToColor:CreateFrames()
             Pixel(int, mouseoverLevel * 100 + DataToColor.C.unitClassification[UnitClassification(DataToColor.C.unitmouseover)], 85)
 
             Pixel(int, DataToColor:NpcId(DataToColor.C.unitmouseover), 86)
-            Pixel(int, DataToColor:getGuidFromUnit(DataToColor.C.unitmouseover), 87)
+            local mouseoverGuid = DataToColor:getGuidFromUnit(DataToColor.C.unitmouseover)
+            Pixel(int, mouseoverGuid, 87)
+            Pixel(int, mouseoverGuid ~= 0 and DataToColor:getMouseOverRange() or 0, 117)
 
             Pixel(int, DataToColor:getUnitRangedDamage(DataToColor.C.unitPlayer), 88)
 

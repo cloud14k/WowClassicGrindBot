@@ -398,7 +398,7 @@ public sealed partial class FrameConfigurator : IDisposable
                     meta.Sizes < 1 ||
                     meta.Sizes > 9 ||
                     meta.Rows != 1 ||
-                    meta.Count != 119)
+                    !FrameConfigMeta.SupportsCellCount(meta.Count))
                 {
                     continue;
                 }

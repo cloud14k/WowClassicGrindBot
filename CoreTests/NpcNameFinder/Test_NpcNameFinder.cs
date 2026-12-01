@@ -84,7 +84,7 @@ internal sealed class Test_NpcNameFinder : IDisposable
         WowProcessInput input = new(loggerFactory.CreateLogger<WowProcessInput>(), new(), process);
 
         npcNameTargeting = new(loggerFactory.CreateLogger<NpcNameTargeting>(),
-            new(), screen, npcNameFinder, locations, input,
+            screen, npcNameFinder, locations, input,
             mouseOverReader, new NoBlacklist(), wait, gmws);
 
         npcNameFinder.ChangeNpcType(types);

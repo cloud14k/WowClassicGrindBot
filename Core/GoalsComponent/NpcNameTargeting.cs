@@ -8,6 +8,9 @@ using SharedLib.NpcFinder;
 using SixLabors.ImageSharp;
 
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
 using System.Threading;
 
 using static Core.BlacklistSourceType;
@@ -16,10 +19,10 @@ namespace Core.Goals;
 
 public sealed partial class NpcNameTargeting : IDisposable
 {
-    private const int INTERACT_DELAY = 5;
+    private const int MaxTargetCandidates = 6;
+    private static readonly TimeSpan TargetScanBudget = TimeSpan.FromMilliseconds(650);
 
     private readonly ILogger<NpcNameTargeting> logger;
-    private readonly CancellationToken token;
     private readonly IWowScreen screen;
     private readonly NpcNameFinder npcNameFinder;
     private readonly NpcNameTargetingLocations locations;
@@ -29,20 +32,27 @@ public sealed partial class NpcNameTargeting : IDisposable
     private readonly Wait wait;
 
     private readonly CursorClassifier classifier;
+    private readonly Func<(bool Available, CursorSample Sample)> sampleTargetCursor;
 
     private readonly IBlacklist mouseOverBlacklist;
 
     private readonly IGameMenuWindowShown gmws;
-
-    private int index;
-    private int npcCount = -1;
+    private int mouseTargetGuid;
 
     public int NpcCount => npcNameFinder.NpcCount;
 
-    private Point[] Targeting => locations.Targeting;
+    internal bool TakeMouseTarget(int guid)
+    {
+        int acquiredGuid = Interlocked.Exchange(ref mouseTargetGuid, 0);
+        return acquiredGuid != 0 && acquiredGuid == guid;
+    }
+
+    internal void ClearMouseTarget() => Interlocked.Exchange(ref mouseTargetGuid, 0);
+
+    private readonly record struct MouseTarget(Point Point, int Id, int Guid, (int? Min, int? Max) Range);
 
     public NpcNameTargeting(ILogger<NpcNameTargeting> logger,
-        CancellationTokenSource cts, IWowScreen screen,
+        IWowScreen screen,
         NpcNameFinder npcNameFinder,
         NpcNameTargetingLocations locations,
         IMouseInput input,
@@ -53,7 +63,6 @@ public sealed partial class NpcNameTargeting : IDisposable
         PlayerReader? targetReader = null)
     {
         this.logger = logger;
-        token = cts.Token;
         this.screen = screen;
         this.npcNameFinder = npcNameFinder;
         this.locations = locations;
@@ -66,6 +75,7 @@ public sealed partial class NpcNameTargeting : IDisposable
         this.gmws = gmws;
 
         classifier = new();
+        sampleTargetCursor = () => (classifier.TrySample(out CursorSample sample), sample);
     }
 
     public void Dispose()
@@ -79,12 +89,6 @@ public sealed partial class NpcNameTargeting : IDisposable
         screen.Enabled = npcNames != NpcNames.None;
     }
 
-    public void Reset()
-    {
-        npcCount = -1;
-        index = 0;
-    }
-
     public void WaitForUpdate(CancellationToken token = default)
     {
         npcNameFinder.WaitForUpdate(token);
@@ -95,75 +99,134 @@ public sealed partial class NpcNameTargeting : IDisposable
         return npcNameFinder.NpcCount > 0;
     }
 
-    public bool AcquireNonBlacklisted(CancellationToken token)
+    public bool AcquireNonBlacklisted(CancellationToken token, Func<bool> stopSearch)
     {
-        if (npcCount != NpcCount)
-        {
-            npcCount = NpcCount;
-            index = 0;
-        }
-
-        if (index > NpcCount - 1)
-        {
-            LogMouseTargetSkipped(logger, "CandidatesExhausted", index, NpcCount, default);
-            return false;
-        }
-
-        ReadOnlySpan<NpcPosition> span = npcNameFinder.Npcs;
-        ref readonly NpcPosition npc = ref span[index];
-
+        NpcPosition[] candidates = npcNameFinder.Npcs
+            .OrderByDescending(npc => npc.Rect.Bottom)
+            .Take(MaxTargetCandidates)
+            .ToArray();
+        int count = candidates.Length;
+        Span<bool> found = stackalloc bool[MaxTargetCandidates];
+        found.Clear();
+        HashSet<int> seenGuids = [];
+        Point origin = npcNameFinder.ToScreenCoordinates();
         screen.GetRectangle(out Rectangle screenRect);
 
-        Point p = Targeting[Random.Shared.Next(Targeting.Length)];
-        p.Offset(npc.ClickPoint);
-        p.Offset(npcNameFinder.ToScreenCoordinates());
-
-        if (!screenRect.Contains(p))
+        MouseTarget? best = null;
+        int bestIndex = -1;
+        long started = Stopwatch.GetTimestamp();
+        foreach (Point offset in locations.Targeting)
         {
-            LogMouseTargetSkipped(logger, "OutsideWindow", index, NpcCount, p);
-            return false;
+            for (int index = 0; index < count; index++)
+            {
+                if (Stopped())
+                    return false;
+                if (Stopwatch.GetElapsedTime(started) >= TargetScanBudget)
+                    break;
+                if (found[index])
+                    continue;
+
+                Point p = candidates[index].ClickPoint;
+                p.Offset(offset);
+                p.Offset(origin);
+                if (ProbeTarget(p, index, count, screenRect, token) is not MouseTarget hovered ||
+                    !seenGuids.Add(hovered.Guid))
+                    continue;
+
+                found[index] = true;
+                if (best is null || PreferTarget(hovered.Range, best.Value.Range))
+                {
+                    best = hovered;
+                    bestIndex = index;
+                }
+            }
         }
 
-        bool cursorMoved = input.SetCursorPos(p);
+        if (best is not MouseTarget chosen || Stopped())
+            return false;
+
+        MouseTarget? confirmed = ProbeTarget(chosen.Point, bestIndex, count, screenRect, token);
+        if (confirmed?.Guid != chosen.Guid || Stopped())
+            return false;
+
+        LogMouseTargetSelected(logger, chosen.Guid, chosen.Range.Min, chosen.Range.Max, seenGuids.Count);
+        int? targetBefore = targetReader?.TargetGuid;
+        // The goal can start as soon as the game reports this target.
+        Interlocked.Exchange(ref mouseTargetGuid, chosen.Guid);
+        input.InteractMouseOver(token);
+        wait.Update(token);
+        if (targetReader != null && targetReader.TargetGuid != chosen.Guid)
+            wait.Until(250, () => token.IsCancellationRequested || targetReader.TargetGuid == chosen.Guid);
+        int? targetAfter = targetReader?.TargetGuid;
+        LogMouseTargetInteraction(logger, chosen.Guid, targetBefore, targetAfter);
+        if (token.IsCancellationRequested || (targetAfter.HasValue && targetAfter != chosen.Guid))
+            return false;
+
+        LogFoundTarget(logger, CursorType.Kill, chosen.Id, chosen.Point);
+        return true;
+
+        bool Stopped() => token.IsCancellationRequested || gmws.GameMenuWindowShown() || stopSearch();
+    }
+
+    private static bool PreferTarget((int? Min, int? Max) candidate, (int? Min, int? Max) current) =>
+        candidate.Max is int candidateMax &&
+        (current.Min is int currentMin ? candidateMax <= currentMin : current.Max is null);
+
+    private MouseTarget? ProbeTarget(Point p, int index, int count, Rectangle screenRect, CancellationToken token)
+    {
+        if (!screenRect.Contains(p))
+        {
+            LogMouseTargetSkipped(logger, "OutsideWindow", index, count, p);
+            return null;
+        }
+
+        if (!input.SetCursorPos(p))
+        {
+            LogMouseTargetSkipped(logger, "CursorMoveFailed", index, count, p);
+            return null;
+        }
         try
         {
             wait.Update(token);
         }
         catch (AddonFrameTimeoutException)
         {
-            LogMouseTargetSkipped(logger, "AddonFrameTimeout", index, NpcCount, p);
+            LogMouseTargetSkipped(logger, "AddonFrameTimeout", index, count, p);
             throw;
         }
 
         if (token.IsCancellationRequested)
-            return false;
+            return null;
 
-        bool cursorAvailable = classifier.TrySample(out CursorSample sample);
+        (bool cursorAvailable, CursorSample sample) = sampleTargetCursor();
         int mouseOverId = mouseOverReader.MouseOverId;
         int mouseOverGuid = mouseOverReader.MouseOverGuid;
-        LogMouseTargetProbe(logger, index, NpcCount, p, cursorMoved, cursorAvailable,
+        // The cursor and addon can report the same move on different frames.
+        if ((cursorAvailable && sample.Type == CursorType.Kill) != (mouseOverId != 0 && mouseOverGuid > 0) &&
+            wait.Update(100))
+        {
+            if (token.IsCancellationRequested)
+                return null;
+            (cursorAvailable, sample) = sampleTargetCursor();
+            mouseOverId = mouseOverReader.MouseOverId;
+            mouseOverGuid = mouseOverReader.MouseOverGuid;
+        }
+        LogMouseTargetProbe(logger, index, count, p, cursorAvailable,
             sample.Type, sample.Hash, sample.Similarity, mouseOverId, mouseOverGuid);
 
-        if (sample.Type is CursorType.Kill && mouseOverId != 0)
+        if (!cursorAvailable || sample.Type != CursorType.Kill || mouseOverId == 0 || mouseOverGuid <= 0)
+            return null;
+
+        if (mouseOverBlacklist.Is())
         {
-            if (mouseOverBlacklist.Is())
-            {
-                LogBlacklistAdded(logger, index, mouseOverId, npc.Rect);
-                index++;
-                return false;
-            }
-
-            int? targetBefore = targetReader?.TargetGuid;
-            input.InteractMouseOver(token);
-            wait.Update(token);
-
-            LogMouseTargetInteraction(logger, mouseOverGuid, targetBefore, targetReader?.TargetGuid);
-            LogFoundTarget(logger, sample.Type, mouseOverReader.MouseOverId, p);
-
-            return true;
+            LogBlacklistRejected(logger, index, mouseOverId, p);
+            return null;
         }
 
-        return false;
+        var range = mouseOverReader.MouseOverRange;
+        return mouseOverReader.MouseOverGuid == mouseOverGuid
+            ? new MouseTarget(p, mouseOverId, mouseOverGuid, range)
+            : null;
     }
 
     public bool FindBy(ReadOnlySpan<CursorType> cursors, CancellationToken token, bool rightClick = false,
@@ -234,8 +297,8 @@ public sealed partial class NpcNameTargeting : IDisposable
     [LoggerMessage(
         EventId = 0160,
         Level = LogLevel.Warning,
-        Message = "NPC {index} added to blacklist {mouseOverId} | {rect}")]
-    static partial void LogBlacklistAdded(ILogger logger, int index, int mouseOverId, Rectangle rect);
+        Message = "NPC {index} rejected by mouseover blacklist {mouseOverId} | {point}")]
+    static partial void LogBlacklistRejected(ILogger logger, int index, int mouseOverId, Point point);
 
     [LoggerMessage(
         EventId = 0161,
@@ -253,9 +316,9 @@ public sealed partial class NpcNameTargeting : IDisposable
     [LoggerMessage(
         EventId = 0163,
         Level = LogLevel.Debug,
-        Message = "Mouse target probe: Index={index} Candidates={candidates} Point={point} CursorMoved={cursorMoved} CursorAvailable={cursorAvailable} Cursor={cursorType} Hash={hash} Similarity={similarity:F1}% MouseOverId={mouseOverId} MouseOverGuid={mouseOverGuid}")]
+        Message = "Mouse target probe: Index={index} Candidates={candidates} Point={point} CursorAvailable={cursorAvailable} Cursor={cursorType} Hash={hash} Similarity={similarity:F1}% MouseOverId={mouseOverId} MouseOverGuid={mouseOverGuid}")]
     static partial void LogMouseTargetProbe(ILogger logger, int index, int candidates, Point point,
-        bool cursorMoved, bool cursorAvailable, CursorType cursorType, ulong hash, double similarity,
+        bool cursorAvailable, CursorType cursorType, ulong hash, double similarity,
         int mouseOverId, int mouseOverGuid);
 
     [LoggerMessage(
@@ -269,6 +332,12 @@ public sealed partial class NpcNameTargeting : IDisposable
         Level = LogLevel.Debug,
         Message = "Mouse target probe skipped: Reason={reason} Index={index} Candidates={candidates} Point={point}")]
     static partial void LogMouseTargetSkipped(ILogger logger, string reason, int index, int candidates, Point point);
+
+    [LoggerMessage(
+        EventId = 0166,
+        Level = LogLevel.Debug,
+        Message = "Mouse target selected: Guid={guid} MinRange={min} MaxRange={max} HoveredUnits={count}")]
+    static partial void LogMouseTargetSelected(ILogger logger, int guid, int? min, int? max, int count);
 
     #endregion
 }
