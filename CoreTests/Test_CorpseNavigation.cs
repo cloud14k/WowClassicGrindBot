@@ -40,6 +40,7 @@ internal static class Test_CorpseNavigation
         ForeverCursorHashes();
         CursorSearchPoints();
         MouseTargetPrefersCloserRange(f.Base);
+        MouseTargetingSettingsPersist();
         Test_ProbeBarReader.MouseOverFrameLayout();
         SlowApproach(f);
         KillCreditHandoff(f);
@@ -314,7 +315,8 @@ internal static class Test_CorpseNavigation
         int nearRange = 11006; // 5–10 yards
         bool changeOnConfirmation = false;
         List<int> probed = [];
-        List<int> interacted = [];
+        List<int> clicked = [];
+        MouseTargetingSettings settings = new();
         TestMouseInput input = new(p =>
         {
             int guid = p == far.ClickPoint ? farGuid : p.X == near.ClickPoint.X + 1 ? nearGuid : 0;
@@ -329,37 +331,48 @@ internal static class Test_CorpseNavigation
         }, () =>
         {
             int guid = fixture.Player.MouseOverGuid;
-            interacted.Add(guid);
+            clicked.Add(guid);
             fixture.Provider.Data[57] = guid;
             fixture.FrameReady.Set();
         });
         using NpcNameTargeting targeting = new(NullLogger<NpcNameTargeting>.Instance,
             screen, finder, locations, input, fixture.Player, new NoBlacklist(), fixture.Wait,
-            new MockGameMenuWindowShown(), fixture.Player);
+            new MockGameMenuWindowShown(), fixture.Player, settings);
         Set(targeting, "sampleTargetCursor", (Func<(bool, CursorSample)>)(() =>
             (true, new CursorSample(0, CursorType.Kill, 100))));
 
         Check(targeting.AcquireNonBlacklisted(default, () => false) &&
-            probed.SequenceEqual([farGuid, 0, nearGuid, nearGuid]) && interacted.SequenceEqual([nearGuid]),
-            "One mouse sweep finds a near mob on a later offset and interacts with it instead of the first far mob");
+            probed.SequenceEqual([farGuid, 0, nearGuid, nearGuid]) && clicked.SequenceEqual([nearGuid]),
+            "One mouse sweep finds a near mob on a later offset and selects it with a left click");
         TabChecksMouseChase(fixture, targeting, nearGuid);
 
         farRange = 101; // 100 yards or farther, with no upper bound
         nearRange = 101046; // 45–100 yards
         probed.Clear();
-        interacted.Clear();
-        Check(targeting.AcquireNonBlacklisted(default, () => false) && interacted.SequenceEqual([nearGuid]),
-            "Distance comparison preserves the far mob's lower bound when its upper bound is unavailable");
+        clicked.Clear();
+        Check(!targeting.AcquireNonBlacklisted(default, () => false) && clicked.Count == 0,
+            "The default 60 yard limit skips an unknown upper bound and a 45–100 yard interval");
 
+        settings.Save(true, 100);
+        probed.Clear();
+        Check(targeting.AcquireNonBlacklisted(default, () => false) && clicked.SequenceEqual([nearGuid]),
+            "A candidate exactly at the configured upper bound is eligible");
+
+        settings.Save(false, 100);
+        probed.Clear();
+        clicked.Clear();
+        Check(!targeting.AcquireNonBlacklisted(default, () => false) && probed.Count == 0 && clicked.Count == 0,
+            "Disabling mouse targeting skips the sweep completely");
+
+        settings.Save(true, 100);
         changeOnConfirmation = true;
         probed.Clear();
-        interacted.Clear();
-        Check(!targeting.AcquireNonBlacklisted(default, () => false) && interacted.Count == 0,
-            "A changed mouseover GUID during confirmation cancels the interaction");
+        Check(!targeting.AcquireNonBlacklisted(default, () => false) && clicked.Count == 0,
+            "A changed mouseover GUID during confirmation cancels the selection");
 
         probed.Clear();
-        Check(!targeting.AcquireNonBlacklisted(default, () => probed.Count > 0) && interacted.Count == 0,
-            "A stop condition raised during the sweep cancels the interaction");
+        Check(!targeting.AcquireNonBlacklisted(default, () => probed.Count > 0) && clicked.Count == 0,
+            "A stop condition raised during the sweep cancels the selection");
 
         using NullAddonDataProvider legacy = new(FrameConfigMeta.LegacyCellCount);
         legacy.Data[117] = 36031; // In the old format, this is the frame clock.
@@ -401,7 +414,7 @@ internal static class Test_CorpseNavigation
             fixture.Backend.Pressed.Count(key => key == ConsoleKey.Tab) == 1,
             "The original chase continues between Tab checks");
 
-        Set(goal, "nextNearestProbeTime", 0d);
+        Set(goal, "lastNearestProbe", 0L);
         fixture.Provider.Data[8] |= 1 << 16;
         fixture.Bits.Update(fixture.Provider);
         goal.Update();
@@ -414,12 +427,43 @@ internal static class Test_CorpseNavigation
         fixture.Provider.Data[111] = 700000;
         fixture.Bits.Update(fixture.Provider);
         fixture.Backend.Pressed.Clear();
+        fixture.Backend.OnPress = key =>
+        {
+            if (key == ConsoleKey.F4) SelectTarget(originalGuid, 35030);
+        };
+        Set(goal, "lastNearestProbe", 0L);
+        goal.Update();
+        Check(Get(goal, "pendingProbe") is not null && fixture.Player.TargetGuid == originalGuid &&
+            fixture.Backend.Pressed.SequenceEqual([ConsoleKey.Tab]),
+            "An unchanged target at 300 ms keeps the Tab probe pending");
+        SelectTarget(candidateGuid, 45040);
+        GoapAgent agent = (GoapAgent)RuntimeHelpers.GetUninitializedObject(typeof(GoapAgent));
+        var plan = new Stack<GoapGoal>();
+        plan.Push(goal);
+        Set(agent, "<Plan>k__BackingField", plan);
+        Set(agent, "<CurrentGoal>k__BackingField", goal);
+        Check(ReferenceEquals(Call(agent, "NextGoal"), goal) && plan.Count == 0,
+            "A delayed Tab target cannot advance the GOAP plan before validation");
+        goal.Update();
+        Check(Get(goal, "pendingProbe") is null && fixture.Player.TargetGuid == originalGuid &&
+            fixture.Backend.Pressed.Contains(ConsoleKey.F4) && !fixture.Backend.Pressed.Contains(ConsoleKey.F3),
+            "A farther target arriving after 300 ms is restored without approaching it");
+
+        fixture.Backend.Pressed.Clear();
+        fixture.Backend.OnPress = key =>
+        {
+            if (key == ConsoleKey.Tab) SelectTarget(candidateGuid, candidateRange);
+        };
         candidateRange = 10005;
-        Set(goal, "nextNearestProbeTime", 0d);
+        Set(goal, "lastNearestProbe", 0L);
+        Set(goal, "approachStart", Stopwatch.GetTimestamp() - (long)(14.5 * Stopwatch.Frequency));
         goal.Update();
         Check(fixture.Player.TargetGuid == candidateGuid && fixture.Backend.Pressed.Contains(ConsoleKey.Tab) &&
             !fixture.Backend.Pressed.Contains(ConsoleKey.F4),
             "A 5–10 yard Tab candidate replaces a 30–35 yard mouse target while moving");
+        Check(Stopwatch.GetElapsedTime((long)Get(goal, "approachStart")).TotalSeconds < 1 &&
+            Stopwatch.GetElapsedTime((long)Get(goal, "lastNearestProbe")).TotalSeconds < 1,
+            "A new target gets a fresh chase timeout while retaining the Tab interval");
         fixture.Backend.OnPress = _ => { };
 
         void SelectTarget(int guid, int range)
@@ -431,11 +475,30 @@ internal static class Test_CorpseNavigation
         }
     }
 
-    private sealed class TestMouseInput(Func<Point, bool> move, Action interact) : IMouseInput
+    private static void MouseTargetingSettingsPersist()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"mouse-targeting-{Guid.NewGuid():N}.json");
+        try
+        {
+            MouseTargetingSettings settings = new(path);
+            Check(settings.Current.Enabled && settings.Current.MaxRange == 60,
+                "A new installation defaults to mouse targeting within 60 yards");
+            settings.Save(false, 42);
+            Check(new MouseTargetingSettings(path).Current == settings.Current &&
+                !settings.Current.Enabled && settings.Current.MaxRange == 42,
+                "Mouse targeting settings take effect immediately and survive reloading");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    private sealed class TestMouseInput(Func<Point, bool> move, Action click) : IMouseInput
     {
         public bool SetCursorPos(Point point) => move(point);
-        public void InteractMouseOver(CancellationToken token) => interact();
-        public void LeftClick(Point point) => throw new NotSupportedException();
+        public void LeftClick(Point point) => click();
+        public void InteractMouseOver(CancellationToken token) => throw new NotSupportedException();
         public bool RightClick(Point point) => throw new NotSupportedException();
     }
 

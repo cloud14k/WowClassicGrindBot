@@ -64,7 +64,7 @@ public sealed class TargetFinder
         }
 
         if (!token.IsCancellationRequested &&
-            !input.KeyboardOnly && !bits.Target())
+            !input.KeyboardOnly && npcNameTargeting.MouseTargetingEnabled && !bits.Target())
         {
             npcNameTargeting.ChangeNpcType(target);
             npcNameTargeting.WaitForUpdate(token);

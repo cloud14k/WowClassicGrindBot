@@ -6,6 +6,7 @@
 @inject WowProcessInput wowInput
 @inject InputBackendSettings inputSettings
 @inject HealthAlarmSettings healthAlarmSettings
+@inject MouseTargetingSettings mouseTargetingSettings
 @inject ILogger<Settings> Logger
 @implements IDisposable
 @using Core.Training
@@ -70,6 +71,26 @@
         <div class="text-muted small">保存后立即切换输入后端，无需重启程序。HID 模式仅在 WoW 位于前台时发送新输入；切到后台会释放已按键并等待恢复。</div>
         @if (inputError is not null) { <div class="text-danger small">@inputError</div> }
         @if (inputSaveMessage is not null && !InputSelectionPending) { <div class="text-success small">@inputSaveMessage</div> }
+    </CardBody>
+</Card>
+
+<Card class="mt-2">
+    <CardHeader>鼠标选怪</CardHeader>
+    <CardBody>
+        <label class="form-check-label">
+            <input type="checkbox" class="form-check-input me-2" @bind="mouseTargetingEnabled" @bind:after="ResetMouseTargetingFeedback" />
+            启用鼠标选怪
+        </label>
+        <div class="d-flex flex-wrap align-items-end gap-2 mt-2">
+            <label>最远距离（码）
+                <input class="form-control" type="number" min="1" max="@MouseTargetingSettings.MaxSupportedRange"
+                       @bind="mouseTargetingMaxRange" @bind:after="ResetMouseTargetingFeedback" disabled="@(!mouseTargetingEnabled)" />
+            </label>
+            <button class="btn btn-primary" @onclick="SaveMouseTargeting">保存</button>
+        </div>
+        <div class="text-muted small mt-1">只选择能确认在距离上限内的怪。关闭后仍可用 Tab 搜索。</div>
+        @if (mouseTargetingError is not null) { <div class="text-danger small">@mouseTargetingError</div> }
+        @if (mouseTargetingSaved) { <div class="text-success small">已保存并生效</div> }
     </CardBody>
 </Card>
 
@@ -151,6 +172,10 @@
     private int selectedRegion;
     private bool healthAlarmEnabled;
     private string? healthAlarmError;
+    private bool mouseTargetingEnabled;
+    private int? mouseTargetingMaxRange;
+    private string? mouseTargetingError;
+    private bool mouseTargetingSaved;
     private string? detectedRegion;
     private TrainingCollectionSettings? trainingSettings;
     private bool trainingEnabled;
@@ -186,9 +211,38 @@
     protected override void OnInitialized()
     {
         healthAlarmEnabled = healthAlarmSettings.Enabled;
+        var mouseTargeting = mouseTargetingSettings.Current;
+        mouseTargetingEnabled = mouseTargeting.Enabled;
+        mouseTargetingMaxRange = mouseTargeting.MaxRange;
         inputBackend = inputSettings.Backend;
         hidPort = inputSettings.Port;
         RefreshHidPorts();
+    }
+
+    private void ResetMouseTargetingFeedback()
+    {
+        mouseTargetingSaved = false;
+        mouseTargetingError = null;
+    }
+
+    private void SaveMouseTargeting()
+    {
+        ResetMouseTargetingFeedback();
+        if (mouseTargetingMaxRange is not (>= 1 and <= MouseTargetingSettings.MaxSupportedRange))
+        {
+            mouseTargetingError = $"请输入 1 到 {MouseTargetingSettings.MaxSupportedRange} 之间的整数。";
+            return;
+        }
+
+        try
+        {
+            mouseTargetingSettings.Save(mouseTargetingEnabled, mouseTargetingMaxRange.Value);
+            mouseTargetingSaved = true;
+        }
+        catch (Exception ex)
+        {
+            mouseTargetingError = $"保存失败：{ex.Message}";
+        }
     }
 
     private void OnHealthAlarmChanged()

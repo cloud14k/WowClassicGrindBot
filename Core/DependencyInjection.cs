@@ -141,6 +141,7 @@ public static class DependencyInjection
         // Production sessions already pass their root recorder, so these are fallbacks.
         s.TryAddSingleton<TrainingCollectionSettings>();
         s.ForwardSingleton<Core.Decision.DecisionSettings>(sp);
+        s.AddSingleton(_ => sp.GetService<MouseTargetingSettings>() ?? new MouseTargetingSettings());
         s.ForwardSingleton<Core.Decision.AIServiceStatus>(sp);
         s.TryAddSingleton<TrainingRecorder>();
         s.ForwardSingleton<ILoggerFactory>(sp);

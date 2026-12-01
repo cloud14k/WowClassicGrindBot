@@ -29,6 +29,7 @@ public sealed partial class NpcNameTargeting : IDisposable
     private readonly IMouseInput input;
     private readonly IMouseOverReader mouseOverReader;
     private readonly PlayerReader? targetReader;
+    private readonly MouseTargetingSettings mouseTargetingSettings;
     private readonly Wait wait;
 
     private readonly CursorClassifier classifier;
@@ -40,6 +41,7 @@ public sealed partial class NpcNameTargeting : IDisposable
     private int mouseTargetGuid;
 
     public int NpcCount => npcNameFinder.NpcCount;
+    internal bool MouseTargetingEnabled => mouseTargetingSettings.Current.Enabled;
 
     internal bool TakeMouseTarget(int guid)
     {
@@ -60,7 +62,8 @@ public sealed partial class NpcNameTargeting : IDisposable
         [FromKeyedServices(MOUSE_OVER)] IBlacklist mouseOverBlacklist,
         Wait wait,
         IGameMenuWindowShown gmws,
-        PlayerReader? targetReader = null)
+        PlayerReader? targetReader = null,
+        MouseTargetingSettings? mouseTargetingSettings = null)
     {
         this.logger = logger;
         this.screen = screen;
@@ -69,6 +72,7 @@ public sealed partial class NpcNameTargeting : IDisposable
         this.input = input;
         this.mouseOverReader = mouseOverReader;
         this.targetReader = targetReader;
+        this.mouseTargetingSettings = mouseTargetingSettings ?? new();
         this.mouseOverBlacklist = mouseOverBlacklist;
         this.wait = wait;
 
@@ -101,6 +105,9 @@ public sealed partial class NpcNameTargeting : IDisposable
 
     public bool AcquireNonBlacklisted(CancellationToken token, Func<bool> stopSearch)
     {
+        if (!MouseTargetingEnabled)
+            return false;
+
         NpcPosition[] candidates = npcNameFinder.Npcs
             .OrderByDescending(npc => npc.Rect.Bottom)
             .Take(MaxTargetCandidates)
@@ -134,6 +141,9 @@ public sealed partial class NpcNameTargeting : IDisposable
                     continue;
 
                 found[index] = true;
+                if (!IsWithinMouseRange(hovered))
+                    continue;
+
                 if (best is null || PreferTarget(hovered.Range, best.Value.Range))
                 {
                     best = hovered;
@@ -146,27 +156,39 @@ public sealed partial class NpcNameTargeting : IDisposable
             return false;
 
         MouseTarget? confirmed = ProbeTarget(chosen.Point, bestIndex, count, screenRect, token);
-        if (confirmed?.Guid != chosen.Guid || Stopped())
+        if (confirmed is not MouseTarget current || current.Guid != chosen.Guid ||
+            !IsWithinMouseRange(current) || Stopped())
             return false;
 
-        LogMouseTargetSelected(logger, chosen.Guid, chosen.Range.Min, chosen.Range.Max, seenGuids.Count);
+        LogMouseTargetSelected(logger, chosen.Guid, current.Range.Min, current.Range.Max, seenGuids.Count);
         int? targetBefore = targetReader?.TargetGuid;
         // The goal can start as soon as the game reports this target.
         Interlocked.Exchange(ref mouseTargetGuid, chosen.Guid);
-        input.InteractMouseOver(token);
+        // Left-click selects the unit without starting the interact run or auto attack.
+        input.LeftClick(chosen.Point);
         wait.Update(token);
         if (targetReader != null && targetReader.TargetGuid != chosen.Guid)
             wait.Until(250, () => token.IsCancellationRequested || targetReader.TargetGuid == chosen.Guid);
         int? targetAfter = targetReader?.TargetGuid;
         LogMouseTargetInteraction(logger, chosen.Guid, targetBefore, targetAfter);
-        if (token.IsCancellationRequested || (targetAfter.HasValue && targetAfter != chosen.Guid))
+        if (targetAfter.HasValue && targetAfter != chosen.Guid)
+        {
+            Interlocked.CompareExchange(ref mouseTargetGuid, 0, chosen.Guid);
+            return false;
+        }
+        if (token.IsCancellationRequested)
             return false;
 
         LogFoundTarget(logger, CursorType.Kill, chosen.Id, chosen.Point);
         return true;
 
-        bool Stopped() => token.IsCancellationRequested || gmws.GameMenuWindowShown() || stopSearch();
+        bool Stopped() => token.IsCancellationRequested || !MouseTargetingEnabled ||
+            gmws.GameMenuWindowShown() || stopSearch();
     }
+
+    private bool IsWithinMouseRange(MouseTarget target) =>
+        target.Range.Max is int max && max >= 0 && max <= mouseTargetingSettings.Current.MaxRange &&
+        (target.Range.Min is not int min || min <= max);
 
     private static bool PreferTarget((int? Min, int? Max) candidate, (int? Min, int? Max) current) =>
         candidate.Max is int candidateMax &&

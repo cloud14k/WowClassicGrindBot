@@ -508,7 +508,8 @@ public sealed partial class GoapAgent : IDisposable
                 catch (OperationCanceledException) { break; }
                 continue;
             }
-            if (decisionManager.Mode == DecisionMode.AI)
+            if (decisionManager.Mode == DecisionMode.AI &&
+                CurrentGoal is not ApproachTargetGoal { HasPendingTargetProbe: true })
             {
                 RunAiTick();
                 continue;
@@ -618,6 +619,13 @@ public sealed partial class GoapAgent : IDisposable
 
     private GoapGoal? NextGoal()
     {
+        // Keep Tab's provisional target out of pull/combat planning until it is resolved.
+        if (CurrentGoal is ApproachTargetGoal { HasPendingTargetProbe: true } approach)
+        {
+            Plan.Clear();
+            return approach;
+        }
+
         UpdateWorldState();
 
         if (WorldState[1 << (int)GoapKey.incombat] || WorldState[1 << (int)GoapKey.isdead])
@@ -951,6 +959,8 @@ public sealed partial class GoapAgent : IDisposable
             waitForSession = !active || paused || decisionManager.Mode != DecisionMode.AI;
             if (!waitForSession)
             {
+                CurrentGoal?.OnExit();
+                CurrentGoal = null;
                 DrainCorpses();
                 if (aiRequest is null || aiRequest.IsCancellationRequested)
                 {
@@ -1006,8 +1016,11 @@ public sealed partial class GoapAgent : IDisposable
                 else aiStatus.Set(aiStatus.Current with { Connected = false, Running = false,
                     CurrentAction = null, LastError = "Waiting for Laya decision" });
             }
-            CurrentGoal?.OnExit();
-            CurrentGoal = null;
+            if (CurrentGoal is not ApproachTargetGoal { HasPendingTargetProbe: true })
+            {
+                CurrentGoal?.OnExit();
+                CurrentGoal = null;
+            }
             Plan.Clear();
             input.Reset();
             logger.LogInformation("DecisionMode={DecisionMode} ExecutedSource={ExecutedSource}",

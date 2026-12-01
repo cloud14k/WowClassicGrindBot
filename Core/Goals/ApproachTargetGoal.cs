@@ -21,6 +21,7 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
 
     private const double NEAREST_PROBE_INTERVAL_MS = 3000;
     private const int NEAREST_PROBE_SETTLE_MS = 300;
+    private const int NEAREST_PROBE_RESPONSE_MS = Wait.FRAME_TIMEOUT_MS;
     private const int SWAP_BACK_MAX_ATTEMPTS = 2;
     private const int STOP_ATTACK_TIMEOUT_MS = 250;
 
@@ -51,7 +52,13 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
     private float initialMinRange;
 
     private bool mouseChase;
-    private double nextNearestProbeTime;
+    private long lastNearestProbe;
+    private NearestProbe? pendingProbe;
+
+    private readonly record struct NearestProbe(int OriginalGuid, int OriginalMin,
+        float RunSpeed, bool Moving, long SampledAt);
+
+    internal bool HasPendingTargetProbe => pendingProbe.HasValue;
 
     private double ApproachDurationMs => GetElapsedTime(approachStart).TotalMilliseconds;
 
@@ -95,8 +102,8 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         if (e.GetType() == typeof(ResumeEvent))
         {
             approachStart = GetTimestamp();
-            mouseChase &= bits.Target_Alive() && playerReader.TargetGuid == initialTargetGuid;
-            nextNearestProbeTime = 0;
+            if (!HasPendingTargetProbe)
+                mouseChase &= bits.Target_Alive() && playerReader.TargetGuid == initialTargetGuid;
             approachExecutor.ResetForNewChase();
             ResetStuckTracking();
             timeoutAttempts = 0;
@@ -117,17 +124,24 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         approachExecutor.ResetForNewChase();
         ResetStuckTracking();
 
-        nextNearestProbeTime = 0;
+        lastNearestProbe = 0;
     }
 
     public override void OnExit()
     {
+        pendingProbe = null;
         input.StopForward(false);
     }
 
     public override void Update()
     {
         wait.Update();
+
+        if (pendingProbe is NearestProbe probe)
+        {
+            ResolveCloserTarget(probe);
+            return;
+        }
 
         bool inCombat = combatLog.PlayerOrPetCombat();
         if (inCombat || !bits.Target_Alive() || playerReader.TargetGuid != initialTargetGuid)
@@ -261,8 +275,8 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
     }
 
     private bool CanProbeCloserTarget() =>
-        mouseChase &&
-        ApproachDurationMs >= nextNearestProbeTime &&
+        mouseChase && npcNameTargeting?.MouseTargetingEnabled == true &&
+        (lastNearestProbe == 0 || GetElapsedTime(lastNearestProbe).TotalMilliseconds >= NEAREST_PROBE_INTERVAL_MS) &&
         !input.TargetNearestTarget.OnCooldown() &&
         !ProbeInterrupted() && !bits.Target_Combat() &&
         !playerReader.WithInPullRange();
@@ -271,98 +285,148 @@ public sealed partial class ApproachTargetGoal : GoapGoal, IGoapEventListener
         combatLog.PlayerOrPetCombat() ||
         playerReader.IsCasting() || bits.Dead() || bits.GameMenuWindowShown();
 
-    private bool CanUseProbeResult() => !ProbeInterrupted() && !bits.Any_AutoAttack();
-
     private void ProbeCloserTarget()
     {
-        nextNearestProbeTime = ApproachDurationMs + NEAREST_PROBE_INTERVAL_MS;
+        lastNearestProbe = GetTimestamp();
         int originalGuid = initialTargetGuid;
         if (bits.Any_AutoAttack())
         {
+            // Cancel the interact run before asking the client to stop its attack.
+            stopMoving.StopForward();
             input.PressStopAttack();
             wait.Until(STOP_ATTACK_TIMEOUT_MS, () => !bits.Any_AutoAttack() || ProbeInterrupted());
-            if (!CanUseProbeResult())
-            {
-                logger.LogDebug("Tab probe skipped because attack remained active for mouse target {Guid}", originalGuid);
-                return;
-            }
         }
 
-        if (!CanUseProbeResult() || !bits.Target_Alive() || !HasTarget(originalGuid) ||
+        if (ProbeInterrupted() || bits.Any_AutoAttack())
+        {
+            logger.LogDebug("Tab probe blocked for {Guid}: PlayerCombat={PlayerCombat}, PetCombat={PetCombat}, Casting={Casting}, Dead={Dead}, Menu={Menu}, AutoShot={AutoShot}, Shoot={Shoot}, Melee={Melee}",
+                originalGuid, bits.Combat(), combatLog.PetEngaged, playerReader.IsCasting(),
+                bits.Dead(), bits.GameMenuWindowShown(), bits.AutoShot(), bits.Shoot(), bits.Auto_Attack());
+            return;
+        }
+
+        if (!bits.Target_Alive() || !HasTarget(originalGuid) || bits.Target_Combat() ||
             playerReader.WithInPullRange() || playerReader.WithInCombatRange())
             return;
 
-        int originalMin = playerReader.MinRange();
-        float speed = playerReader.RunSpeed;
-        bool moving = bits.Moving();
-        long sampledAt = GetTimestamp();
-        // Resolve the candidate before GOAP can pull the temporary target.
+        NearestProbe probe = new(originalGuid, playerReader.MinRange(), playerReader.RunSpeed,
+            bits.Moving(), GetTimestamp());
+        pendingProbe = probe;
         input.PressNearestTarget();
         logger.LogDebug("Checking for a closer target with Tab. Current target {Guid}, minimum range {MinRange} yards",
-            originalGuid, originalMin);
-        wait.Until(NEAREST_PROBE_SETTLE_MS, () => !CanUseProbeResult() ||
-            (bits.Target() && playerReader.TargetGuid > 0 && playerReader.TargetGuid != originalGuid));
+            probe.OriginalGuid, probe.OriginalMin);
+        wait.Until(NEAREST_PROBE_SETTLE_MS, () => ProbeInterrupted() || !HasTarget(probe.OriginalGuid));
+        ResolveCloserTarget(probe);
+    }
 
-        if (!CanUseProbeResult() || HasTarget(originalGuid))
+    private void ResolveCloserTarget(NearestProbe probe)
+    {
+        if (bits.Dead())
+        {
+            pendingProbe = null;
+            return;
+        }
+        if (bits.GameMenuWindowShown() || playerReader.IsCasting())
             return;
 
-        // Give the addon one more frame to settle the candidate's range.
-        if (bits.Target() && wait.Update(NEAREST_PROBE_SETTLE_MS) && CanUseProbeResult())
+        int candidateGuid = playerReader.TargetGuid;
+        if (!bits.Target() || candidateGuid <= 0 || candidateGuid == probe.OriginalGuid)
         {
-            int candidateGuid = playerReader.TargetGuid;
-            int candidateMin = playerReader.MinRange();
-            int candidateMax = playerReader.MaxRange();
-            // Allow for the distance closed on the original target since its range was sampled.
-            double movementAllowance = 0;
-            if (moving || bits.Moving())
-            {
-                movementAllowance = speed > 0
-                    ? Math.Ceiling(speed * GetElapsedTime(sampledAt).TotalSeconds)
-                    : double.PositiveInfinity;
-            }
-
-            if (candidateGuid > 0 && candidateGuid != originalGuid && bits.Target_Alive() &&
-                bits.Target_Hostile() && !targetBlacklist.Is() &&
-                candidateMax > 0 && candidateMax + movementAllowance <= originalMin &&
-                candidateMin <= candidateMax && candidateMin < originalMin &&
-                HasTarget(candidateGuid))
-            {
-                stopMoving.Stop();
-                initialTargetGuid = candidateGuid;
-                initialMinRange = candidateMin;
-                approachExecutor.ResetForNewChase();
-                ResetStuckTracking();
-                logger.LogInformation("Chase target changed from {PreviousGuid} to {TargetGuid}: {MinRange}–{MaxRange} vs {PreviousMinRange}+ yards",
-                    originalGuid, candidateGuid, candidateMin, candidateMax, originalMin);
+            if (GetElapsedTime(probe.SampledAt).TotalMilliseconds < NEAREST_PROBE_RESPONSE_MS)
                 return;
-            }
-            logger.LogDebug("Tab candidate {Guid} at {MinRange}–{MaxRange} yards rejected; restoring {OriginalGuid}",
-                candidateGuid, candidateMin, candidateMax, originalGuid);
+
+            if (!HasTarget(probe.OriginalGuid) && !combatLog.PlayerOrPetCombat() &&
+                !bits.Any_AutoAttack() && !RestoreChaseTarget(probe.OriginalGuid))
+                return;
+            pendingProbe = null;
+            return;
         }
 
-        RestoreChaseTarget(originalGuid);
+        // Validate range on a fresh frame with the same candidate.
+        if (!wait.Update(NEAREST_PROBE_SETTLE_MS) || !HasTarget(candidateGuid) ||
+            bits.GameMenuWindowShown() || bits.Dead() || playerReader.IsCasting())
+            return;
+
+        if (combatLog.PlayerOrPetCombat() || bits.Any_AutoAttack())
+        {
+            // Hand a real attacker to combat. A temporary Tab target must not drive a pull.
+            if (!combatLog.IsCurrentCombatTarget(playerReader))
+            {
+                stopMoving.Stop();
+                if (bits.Any_AutoAttack())
+                    input.PressStopAttack();
+                if (HasTarget(candidateGuid))
+                {
+                    input.PressClearTarget();
+                    wait.Until(NEAREST_PROBE_SETTLE_MS, () => !HasTarget(candidateGuid));
+                    if (HasTarget(candidateGuid))
+                        throw new TargetClearFailedException($"Could not clear interrupted Tab target {candidateGuid}.");
+                }
+            }
+
+            mouseChase = false;
+            pendingProbe = null;
+            return;
+        }
+
+        int candidateMin = playerReader.MinRange();
+        int candidateMax = playerReader.MaxRange();
+        double movementAllowance = 0;
+        if (probe.Moving || bits.Moving())
+        {
+            float speed = Math.Max(probe.RunSpeed, playerReader.RunSpeed);
+            movementAllowance = speed > 0
+                ? Math.Ceiling(speed * GetElapsedTime(probe.SampledAt).TotalSeconds)
+                : double.PositiveInfinity;
+        }
+
+        if (npcNameTargeting?.MouseTargetingEnabled == true &&
+            bits.Target_Alive() && bits.Target_Hostile() && !targetBlacklist.Is() &&
+            candidateMax > 0 && candidateMax + movementAllowance <= probe.OriginalMin &&
+            candidateMin <= candidateMax && candidateMin < probe.OriginalMin && HasTarget(candidateGuid))
+        {
+            stopMoving.Stop();
+            initialTargetGuid = candidateGuid;
+            initialMinRange = candidateMin;
+            approachStart = GetTimestamp();
+            timeoutAttempts = 0;
+            approachExecutor.ResetForNewChase();
+            ResetStuckTracking();
+            pendingProbe = null;
+            logger.LogInformation("Chase target changed from {PreviousGuid} to {TargetGuid}: {MinRange}–{MaxRange} vs {PreviousMinRange}+ yards",
+                probe.OriginalGuid, candidateGuid, candidateMin, candidateMax, probe.OriginalMin);
+            return;
+        }
+
+        logger.LogDebug("Tab candidate {Guid} at {MinRange}–{MaxRange} yards rejected; restoring {OriginalGuid}",
+            candidateGuid, candidateMin, candidateMax, probe.OriginalGuid);
+        if (RestoreChaseTarget(probe.OriginalGuid))
+            pendingProbe = null;
     }
 
     private bool HasTarget(int guid) => bits.Target() && playerReader.TargetGuid == guid;
 
-    private void RestoreChaseTarget(int originalGuid)
+    private bool RestoreChaseTarget(int originalGuid)
     {
         for (int attempt = 0; attempt < SWAP_BACK_MAX_ATTEMPTS; attempt++)
         {
-            if (!CanUseProbeResult() || HasTarget(originalGuid))
-                return;
+            if (ProbeInterrupted() || bits.Any_AutoAttack() || HasTarget(originalGuid))
+                return HasTarget(originalGuid);
 
             input.PressLastTarget();
-            wait.Until(NEAREST_PROBE_SETTLE_MS, () => HasTarget(originalGuid) || !CanUseProbeResult());
+            wait.Until(NEAREST_PROBE_SETTLE_MS, () => HasTarget(originalGuid) || ProbeInterrupted() || bits.Any_AutoAttack());
         }
 
-        if (!CanUseProbeResult() || HasTarget(originalGuid) || !bits.Target())
-            return;
+        if (HasTarget(originalGuid) || !bits.Target())
+            return true;
+        if (ProbeInterrupted() || bits.Any_AutoAttack())
+            return false;
 
         input.PressClearTarget();
-        wait.Update();
-        if (bits.Target() && CanUseProbeResult() && !HasTarget(originalGuid))
+        wait.Until(NEAREST_PROBE_SETTLE_MS, () => !bits.Target() || HasTarget(originalGuid));
+        if (bits.Target() && !HasTarget(originalGuid))
             throw new TargetClearFailedException($"Could not restore chase target {originalGuid} or clear the rejected Tab target.");
+        return true;
     }
 
     private void RandomJump()
