@@ -27,6 +27,7 @@ public sealed class AdhocGoal : GoapGoal
     private const int FailedCastRetryDelayMs = 3000;
     private long lastFailedCast;
     private bool confirmedMonkeyWhileAuraRestricted;
+    private readonly PetHealDiagnostics petHealDiagnostics = new();
 
     public AdhocGoal(KeyAction key, ILogger logger,
         ConfigurableInput input, Wait wait,
@@ -57,6 +58,9 @@ public sealed class AdhocGoal : GoapGoal
 
     public override bool CanRun()
     {
+        if (!bits.Combat())
+            petHealDiagnostics.Log(logger, "Adhoc", key, playerReader, bits, castingHandler.SpellInQueue());
+
         if (bits.Dead() || !playerReader.AuraDataRestricted)
             confirmedMonkeyWhileAuraRestricted = false;
 

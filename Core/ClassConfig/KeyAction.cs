@@ -373,6 +373,9 @@ public sealed partial class KeyAction
         return canRun = true;
     }
 
+    public int RetryDelayRemainingMs => (int)Math.Max(0,
+        (retryAfterTimestamp - System.Diagnostics.Stopwatch.GetTimestamp()) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+
     public bool CanBeInterrupted()
     {
         if (canBeInterruptedTime == globalTime.Value)

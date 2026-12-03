@@ -1,5 +1,6 @@
 {
   "ClassName": "Hunter",
+  "Skin": true,
   "Blacklist": [
     "Greater Barrens Kodo",    
     "Wooly Kodo"
@@ -34,7 +35,7 @@
       },
       {
         "Name": "Mend Pet",
-        "Key": "N7",
+        "Key": "0",
         "Cooldown": 15000,
         "Requirements": [
           "Has Pet",
@@ -100,6 +101,16 @@
   },
   "Adhoc": {
     "Sequence": [
+      {
+        "Name": "Mend Pet",
+        "Key": "0",
+        "InCombat": "false",
+        "Cooldown": 15000,
+        "Requirements": [
+          "Has Pet",
+          "PetHealth% < 50"
+        ]
+      },
       {
         "Name": "Aspect of the Hawk",
         "Key": "5",

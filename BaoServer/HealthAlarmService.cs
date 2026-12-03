@@ -17,6 +17,7 @@ public sealed class HealthAlarmService(
     {
         long lastBeep = 0;
         long lastPlayerLog = 0;
+        long lastPetLog = 0;
         bool sounding = false;
         try
         {
@@ -49,6 +50,15 @@ public sealed class HealthAlarmService(
                             int percent = player.PetHealthPercent();
                             if (percent >= 0) pet = percent;
                         }
+                    }
+                    int petPercent = player.PetHealthPercent();
+                    if ((pet is < 50 || petPercent is >= 0 and < 50 ||
+                        (player.PetGuid != 0) != bits.Pet()) &&
+                        (lastPetLog == 0 || Stopwatch.GetElapsedTime(lastPetLog) >= TimeSpan.FromSeconds(5)))
+                    {
+                        lastPetLog = Stopwatch.GetTimestamp();
+                        logger.LogInformation("Pet health diagnostic: hasPet={HasPet}, petGuid={PetGuid}, health={Health}, maxHealth={MaxHealth}, healPercent={HealPercent}, alarmPercent={AlarmPercent}, combat={Combat}",
+                            bits.Pet(), player.PetGuid, player.PetHealth(), player.PetMaxHealth(), petPercent, pet, bits.Combat());
                     }
                     interval = HealthAlarm.IntervalMilliseconds(hp, pet);
                 }

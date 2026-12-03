@@ -40,6 +40,7 @@ public sealed class CombatGoal : GoapGoal, IGoapEventListener
     private int timeoutAttempts;
     private long lastTimeoutAttempt;
     private long pausedAt;
+    private readonly PetHealDiagnostics petHealDiagnostics = new();
 
     public CombatGoal(ILogger<CombatGoal> logger, ConfigurableInput input,
         Wait wait, PlayerReader playerReader, StopMoving stopMoving, AddonBits bits,
@@ -187,6 +188,8 @@ public sealed class CombatGoal : GoapGoal, IGoapEventListener
         for (int i = 0; bits.Target_Alive() && i < span.Length; i++)
         {
             KeyAction keyAction = span[i];
+
+            petHealDiagnostics.Log(logger, "Combat", keyAction, playerReader, bits, castingHandler.SpellInQueue());
 
             if (castingHandler.SpellInQueue() && !keyAction.BaseAction)
             {
