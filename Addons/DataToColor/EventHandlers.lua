@@ -44,7 +44,7 @@ local CAST_START = 999998
 local CAST_SUCCESS = 999999
 
 -- Short codes for the per-spell cast event queue (cell 113).
--- Errors 1..18 from errorList map directly to the same UI_ERROR.* values
+-- Error codes from errorList map directly to the same UI_ERROR.* values
 -- on the bot side; sentinels above 250 are remapped by the bot back to the
 -- 999997/8/9 constants. Layout: encoded = spellId + eventCode * 65536.
 local EVENT_CODE_CAST_SENT = 251
@@ -110,7 +110,8 @@ local spellFailedErrors = {
     SPELL_FAILED_MOVING = 6,
     SPELL_FAILED_STUNNED = 9,
     ERR_SPELL_OUT_OF_RANGE = 3,
-    SPELL_FAILED_LINE_OF_SIGHT = 18
+    SPELL_FAILED_LINE_OF_SIGHT = 18,
+    SPELL_FAILED_TOO_CLOSE = 19
 }
 
 local specialErrorS = {}
@@ -955,6 +956,37 @@ function DataToColor:OnMerchantClosed(event)
     DataToColor.gossipQueue:push(MERCHANT_CLOSED_V)
 end
 
+function DataToColor:RememberLiveTargetForCorpse(guid, tapDenied)
+    if DataToColor.ClientVersion ~= 20 then return end
+    local snapshot = DataToColor.liveTargetForCorpse
+    if not snapshot or snapshot.guid ~= guid then
+        snapshot = { guid = guid }
+        DataToColor.liveTargetForCorpse = snapshot
+    end
+    snapshot.seenAt = GetTime()
+    snapshot.tapDenied = tapDenied or false
+    if DataToColor.lastReportedCorpseGUID == guid then
+        DataToColor.lastReportedCorpseGUID = nil
+    end
+end
+
+local function ReportObservedCorpse(guid, tapDenied)
+    if DataToColor.ClientVersion ~= 20 or tapDenied or
+        DataToColor.lastReportedCorpseGUID == guid then return end
+    local snapshot = DataToColor.liveTargetForCorpse
+    if not snapshot or snapshot.guid ~= guid or snapshot.tapDenied or
+        GetTime() - snapshot.seenAt > 1 then return end
+    if guid:sub(1, 9) ~= "Creature-" then return end
+    local packedGuid = DataToColor:getGuidFromUUID(guid)
+    if not packedGuid or packedGuid <= 0 then return end
+
+    DataToColor.lastReportedCorpseGUID = guid
+    DataToColor.ObservedCorpseQueue:push(packedGuid)
+    local diag = DataToColor.KillEventDiag
+    diag.observedCorpseReports = (diag.observedCorpseReports or 0) + 1
+    diag.lastObservedCorpseGuid = packedGuid
+end
+
 function DataToColor:OnPlayerTargetChanged(event)
     DataToColor.targetChanged = true
 
@@ -964,9 +996,11 @@ function DataToColor:OnPlayerTargetChanged(event)
         DataToColor.lastObservedTargetGUID = targetGUID
         DataToColor.lastObservedTargetTapDenied = DataToColor:UnitIsTapDenied(target) or false
         DataToColor.lastPolledDeathGUID = nil
-        if not UnitIsDeadOrGhost(target) and
-            DataToColor.lastHandledTargetDeathGUID == targetGUID then
-            DataToColor.lastHandledTargetDeathGUID = nil
+        if not UnitIsDeadOrGhost(target) then
+            DataToColor:RememberLiveTargetForCorpse(targetGUID, DataToColor.lastObservedTargetTapDenied)
+            if DataToColor.lastHandledTargetDeathGUID == targetGUID then
+                DataToColor.lastHandledTargetDeathGUID = nil
+            end
         end
     end
 
@@ -1013,6 +1047,10 @@ function DataToColor:OnPlayerTargetDied(event)
     else
         tapDenied = DataToColor:UnitIsTapDenied(target)
     end
+    -- Do not attribute an event for a previous target to a new, live target.
+    if targetGUID and (usedCachedGUID or UnitIsDeadOrGhost(target)) then
+        ReportObservedCorpse(targetGUID, tapDenied)
+    end
     DataToColor:HandleTargetDeath(targetGUID, tapDenied, usedCachedGUID, false)
 end
 
@@ -1023,6 +1061,7 @@ function DataToColor:HandleTargetDeath(targetGUID, tapDenied, usedCachedGUID, fr
     local diag = DataToColor.KillEventDiag
     if fromPoll then
         if not targetGUID then return end
+        ReportObservedCorpse(targetGUID, tapDenied)
         if targetGUID ~= DataToColor.lastPolledDeathGUID then
             diag.targetPollDeaths = diag.targetPollDeaths + 1
             DataToColor.lastPolledDeathGUID = targetGUID
@@ -1394,7 +1433,9 @@ function DataToColor:OnUnitHealth_BitCache(event, unit)
         if targetGUID then
             DataToColor.lastObservedTargetGUID = targetGUID
             DataToColor.lastObservedTargetTapDenied = DataToColor:UnitIsTapDenied(unit) or false
-            if UnitIsDeadOrGhost(unit) and DataToColor.HandleTargetDeath then
+            if not UnitIsDeadOrGhost(unit) then
+                DataToColor:RememberLiveTargetForCorpse(targetGUID, DataToColor.lastObservedTargetTapDenied)
+            elseif DataToColor.HandleTargetDeath then
                 DataToColor:HandleTargetDeath(targetGUID, DataToColor.lastObservedTargetTapDenied, false, true)
             end
         end

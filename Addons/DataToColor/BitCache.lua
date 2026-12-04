@@ -441,6 +441,7 @@ local function UpdatePolledValues()
         if targetIsDead and DataToColor.HandleTargetDeath then
             DataToColor:HandleTargetDeath(targetGUID, DataToColor.lastObservedTargetTapDenied, false, true)
         elseif not targetIsDead then
+            DataToColor:RememberLiveTargetForCorpse(targetGUID, DataToColor.lastObservedTargetTapDenied)
             DataToColor.lastPolledDeathGUID = nil
             if DataToColor.lastHandledTargetDeathGUID == targetGUID then
                 DataToColor.lastHandledTargetDeathGUID = nil

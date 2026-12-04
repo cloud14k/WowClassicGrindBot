@@ -341,6 +341,7 @@ public sealed partial class GoapAgent : IDisposable
 
         combatLog.KillCredit += OnKillCredit;
         combatLog.TargetDeathObserved += OnTargetDeathObserved;
+        combatLog.TargetCorpseReported += OnTargetCorpseReported;
         combatLog.PlayerDeath += PlayerDied;
 
         addonReader.SessionReset();
@@ -399,6 +400,7 @@ public sealed partial class GoapAgent : IDisposable
 
         combatLog.KillCredit -= OnKillCredit;
         combatLog.TargetDeathObserved -= OnTargetDeathObserved;
+        combatLog.TargetCorpseReported -= OnTargetCorpseReported;
         combatLog.PlayerDeath -= PlayerDied;
         decisionSettings.Changed -= OnDecisionChanged;
         foreach (CancellationTokenSource request in aiRequests)
@@ -858,6 +860,22 @@ public sealed partial class GoapAgent : IDisposable
         CorpseTargetSnapshot? snapshot = Volatile.Read(ref lastCorpseTarget);
         if (snapshot is { Engaged: true } && snapshot.Guid == guid)
             QueueCorpse(guid, snapshot.Distance, generation, credited: false);
+    }
+
+    private void OnTargetCorpseReported(int guid)
+    {
+        long generation = Volatile.Read(ref corpseGeneration);
+        if (!CanQueueUncreditedCorpse() ||
+            (bits.Target() && playerReader.TargetGuid == guid && (bits.Target_Tagged() || bits.Target_Player())))
+            return;
+
+        CorpseTargetSnapshot? snapshot = Volatile.Read(ref lastCorpseTarget);
+        if (snapshot is not { Engaged: true } || snapshot.Guid != guid ||
+            GetElapsedTime(snapshot.LastSeen).TotalMilliseconds > LOST_TARGET_CORPSE_WINDOW_MS)
+            return;
+
+        QueueCorpse(guid, snapshot.Distance, generation, credited: false);
+        logger.LogInformation("Checking recently engaged target {TargetGuid} for loot after addon death report.", guid);
     }
 
     private bool CanQueueUncreditedCorpse() => Active && classConfig.Loot &&

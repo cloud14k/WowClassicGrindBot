@@ -13,6 +13,7 @@ namespace Core.Goals;
 public sealed class CombatGoal : GoapGoal, IGoapEventListener
 {
     public const int COMBAT_TIMEOUT_MS = 180_000;
+    private const int HUNTER_CLOSE_RECOVERY_MS = 2000;
 
     public override float Cost => 4f;
     public override bool CanRun() => bits.Target_Alive();
@@ -36,6 +37,10 @@ public sealed class CombatGoal : GoapGoal, IGoapEventListener
     private float lastMaxDistance;
     private long combatStartedAt;
     private int trackedTargetGuid;
+    private int rangedFacingTargetGuid;
+    private int hunterClosingTargetGuid;
+    private long hunterTooCloseAt;
+    private int hunterTooCloseMinRange;
     private int lastTargetHealth;
     private int timeoutAttempts;
     private long lastTimeoutAttempt;
@@ -123,6 +128,9 @@ public sealed class CombatGoal : GoapGoal, IGoapEventListener
     public override void OnEnter()
     {
         ResetCombatTracking();
+        rangedFacingTargetGuid = 0;
+        hunterClosingTargetGuid = 0;
+        hunterTooCloseAt = 0;
 
         if (mountHandler.IsMounted())
         {
@@ -175,6 +183,18 @@ public sealed class CombatGoal : GoapGoal, IGoapEventListener
             threatFinder.UnstuckDeadSoftTargetLock();
         }
 
+        int targetGuid = playerReader.TargetGuid;
+        bool hunter = playerReader.Class == UnitClass.Hunter;
+        bool closingToMelee = hunter && HandleHunterDeadZone(targetGuid);
+        if (hunter && !closingToMelee &&
+            (rangedFacingTargetGuid != targetGuid || playerReader.LastUIError == UI_ERROR.ERR_BADATTACKFACING) &&
+            castingHandler.TryFaceHunterRangedTarget(targetGuid))
+        {
+            rangedFacingTargetGuid = targetGuid;
+            if (HandleLostTarget() || playerReader.TargetGuid != targetGuid || !playerReader.WithInCombatRange())
+                return;
+        }
+
         if (classConfig.AutoPetAttack &&
             bits.Pet() &&
             bits.Target_Alive() &&
@@ -183,6 +203,9 @@ public sealed class CombatGoal : GoapGoal, IGoapEventListener
         {
             input.PressPetAttack();
         }
+
+        if (closingToMelee)
+            return;
 
         ReadOnlySpan<KeyAction> span = Keys;
         for (int i = 0; bits.Target_Alive() && i < span.Length; i++)
@@ -209,13 +232,64 @@ public sealed class CombatGoal : GoapGoal, IGoapEventListener
 
             bool interrupt() => bits.Target_Alive() && keyAction.CanBeInterrupted();
 
-            if (castingHandler.CastIfReady(keyAction, interrupt))
+            if (castingHandler.CastIfReady(keyAction, interrupt) || (hunter && playerReader.TargetTooClose(targetGuid)))
             {
                 break;
             }
         }
 
         HandleLostTarget();
+    }
+
+    private bool HandleHunterDeadZone(int targetGuid)
+    {
+        if (targetGuid == 0 || !bits.Target_Alive() || !bits.Target_Hostile())
+            return false;
+
+        if (hunterClosingTargetGuid != targetGuid)
+            hunterTooCloseAt = 0;
+        int min = playerReader.MinRange();
+        int max = playerReader.MaxRange();
+        bool tooClose = playerReader.TargetTooClose(targetGuid);
+        if (tooClose)
+        {
+            playerReader.LastUIError = UI_ERROR.NONE;
+            hunterTooCloseAt = Stopwatch.GetTimestamp();
+            hunterTooCloseMinRange = min;
+        }
+
+        bool melee = playerReader.IsInMeleeRange();
+        bool inGap = min is >= 5 and < 8 && max >= min && max <= 10 &&
+            !playerReader.SpellInRange.Hunter_AutoShoot;
+        bool closingAfterError = hunterTooCloseAt != 0 &&
+            Stopwatch.GetElapsedTime(hunterTooCloseAt).TotalMilliseconds < HUNTER_CLOSE_RECOVERY_MS &&
+            min <= Max(8, hunterTooCloseMinRange);
+
+        if ((inGap || closingAfterError || (melee && hunterClosingTargetGuid == targetGuid)) &&
+            bits.AutoShot() && !input.StopAttack.OnCooldown())
+        {
+            input.PressStopAttack();
+            wait.Update();
+            if (playerReader.TargetGuid != targetGuid || !bits.Target_Alive() || !bits.Target_Hostile())
+                return true;
+            melee = playerReader.IsInMeleeRange();
+        }
+
+        if (melee || (!inGap && !closingAfterError))
+        {
+            if (hunterClosingTargetGuid == targetGuid)
+                stopMoving.StopForward();
+            hunterClosingTargetGuid = 0;
+            hunterTooCloseAt = 0;
+            return false;
+        }
+
+        if (hunterClosingTargetGuid != targetGuid)
+            logger.LogInformation("Hunter closing into melee against target {TargetGuid} at {MinRange}-{MaxRange} yards", targetGuid, min, max);
+        hunterClosingTargetGuid = targetGuid;
+        rangedFacingTargetGuid = 0;
+        castingHandler.ApproachHunterMeleeTarget();
+        return true;
     }
 
     private bool HandleLostTarget()

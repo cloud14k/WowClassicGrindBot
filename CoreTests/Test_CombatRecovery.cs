@@ -109,7 +109,206 @@ internal static class Test_CombatRecovery
         fixture.Finder.FindPossibleThreats([]);
         Assert(fixture.Backend.Pressed.Count == 0, "Tab cooldown prevents search input spam.");
 
+        fixture.Reset();
+        fixture.Config.Approach.ConsoleKey = ConsoleKey.Home;
+        fixture.Provider.Data[49] = 5000; // 0–5 yd.
+        fixture.Provider.Data[96] = 4000030;
+        fixture.Backend.OnPress = key =>
+        {
+            if (key == ConsoleKey.Tab)
+                fixture.SetTarget(987, hostile: true, targetsUs: true);
+        };
+        recovery.Update();
+        Assert(fixture.Backend.Pressed.SequenceEqual([ConsoleKey.Tab, ConsoleKey.Home]),
+            "Combat recovery interacts with a melee threat before handing it to CombatGoal.");
+
+        UnconfirmedMeleeSwing();
+        HunterRangedFacing();
         Console.WriteLine("Combat recovery regression: PASS");
+    }
+
+    private static void UnconfirmedMeleeSwing()
+    {
+        using Fixture fixture = new();
+        using CancellationTokenSource<GoapAgent> session = new();
+        StopMoving stop = new(fixture.ProcessInput, fixture.Player, session, fixture.Bits);
+        CastingHandler casting = new(NullLogger<CastingHandler>.Instance,
+            fixture.Input, fixture.Config, fixture.Bits,
+            new ActionBarBits<IUsableAction>(), new ActionBarBits<ICurrentAction>(), new ActionBarCastTimeReader(),
+            new CastEventReader(), fixture.Wait, null, fixture.Player, null, fixture.CombatLog, stop, null, null,
+            new ApproachThrottle(fixture.Input, fixture.Player));
+
+        fixture.Config.Approach.ConsoleKey = ConsoleKey.Home;
+        fixture.Config.StopAttack.ConsoleKey = ConsoleKey.Delete;
+        fixture.SetTarget(987, hostile: true, targetsUs: true);
+        fixture.Provider.Data[49] = 5000; // 0–5 yd.
+        fixture.Provider.Data[96] = 4000030;
+
+        KeyAction raptor = new() { Name = "Raptor Strike", ConsoleKey = ConsoleKey.D4, AfterCastWaitSwing = true };
+        Assert(!casting.Cast(raptor, () => false) && raptor.RetryDelayRemainingMs > 0 &&
+            fixture.Backend.Pressed.SequenceEqual([ConsoleKey.Delete, ConsoleKey.D4, ConsoleKey.Home]),
+            "A next-swing attack without feedback re-faces the target and defers the retry.");
+
+        fixture.Config.Approach.ResetCooldown();
+        fixture.Backend.Pressed.Clear();
+        fixture.Backend.OnPress = key =>
+        {
+            if (key == ConsoleKey.D4)
+                fixture.SetTarget(456, hostile: true, targetsUs: true);
+        };
+        Assert(!casting.Cast(raptor, () => false) &&
+            fixture.Backend.Pressed.SequenceEqual([ConsoleKey.Delete, ConsoleKey.D4]),
+            "A failed swing does not interact with a different target selected during the attempt.");
+    }
+
+    private static void HunterRangedFacing()
+    {
+        using Fixture fixture = new();
+        using CancellationTokenSource<GoapAgent> session = new();
+        using BagReader bag = new(null, new EquipmentReader(null));
+        StopMoving stop = new(fixture.ProcessInput, fixture.Player, session, fixture.Bits);
+        ActionBarCastTimeReader castTimes = new();
+        CastingHandler casting = new(NullLogger<CastingHandler>.Instance,
+            fixture.Input, fixture.Config, fixture.Bits,
+            new ActionBarBits<IUsableAction>(), new ActionBarBits<ICurrentAction>(), castTimes,
+            new CastEventReader(), fixture.Wait, null, fixture.Player, bag, fixture.CombatLog, stop, null, null,
+            new ApproachThrottle(fixture.Input, fixture.Player));
+        MountHandler mount = new(NullLogger<MountHandler>.Instance, fixture.Input, fixture.Config,
+            fixture.Bits, fixture.Wait, fixture.Player, null, null, stop, null);
+        fixture.Config.AutoPetAttack = false;
+        fixture.Config.Approach.ConsoleKey = ConsoleKey.Home;
+        fixture.Provider.Data[46] = (int)UnitClass.Hunter * 100 + (int)ClientVersion.Forever;
+        fixture.Provider.Data[49] = 20015; // 15–20 yd.
+        fixture.Provider.Data[96] = 4000030;
+
+        KeyAction autoShot = new() { Name = "Auto Shot", ConsoleKey = ConsoleKey.D3 };
+        KeyAction melee = new() { Name = "AutoAttack", ConsoleKey = ConsoleKey.F8, BaseAction = true };
+        RecordInt tick = new(0);
+        autoShot.Init(NullLogger.Instance, false, fixture.Player, tick);
+        melee.Init(NullLogger.Instance, false, fixture.Player, tick);
+        autoShot.RequirementsRuntime = [new() { HasRequirement = () => !fixture.Bits.AutoShot() && !fixture.Player.IsInMeleeRange() }];
+        melee.RequirementsRuntime = [new() { HasRequirement = fixture.Player.IsInMeleeRange }];
+        fixture.Config.Combat.Sequence = [autoShot, melee];
+        fixture.Backend.OnPress = key =>
+        {
+            if (key == ConsoleKey.Tab)
+            {
+                fixture.SetTarget(987, hostile: true, targetsUs: true);
+                fixture.Provider.Data[8] |= 1 << 13; // Ammo.
+            }
+            else if (key == ConsoleKey.Home)
+            {
+                fixture.Provider.Data[3] += 100000;
+                fixture.Provider.Data[9] |= 1 << 22; // Interact begins moving toward the target.
+            }
+            else if (key == fixture.Config.ForwardKey)
+            {
+                fixture.Provider.Data[9] &= ~(1 << 22);
+            }
+            else if (key == ConsoleKey.D3)
+            {
+                fixture.Provider.Data[8] |= 1 << 16; // Auto Shot begins.
+            }
+            fixture.Bits.Update(fixture.Provider);
+        };
+        fixture.Finder.FindPossibleThreats(fixture.Config.Combat.Sequence);
+        CombatGoal combat = new(NullLogger<CombatGoal>.Instance, fixture.Input, fixture.Wait, fixture.Player,
+            stop, fixture.Bits, fixture.Config, fixture.Config, casting, fixture.CombatLog, mount, castTimes, fixture.Finder);
+        combat.OnEnter();
+        fixture.Provider.Data[0]++;
+        tick.Update(fixture.Provider);
+        combat.Update();
+        Assert(fixture.Backend.Pressed.SequenceEqual([ConsoleKey.Tab, ConsoleKey.Home, fixture.Config.ForwardKey, ConsoleKey.D3]) &&
+            fixture.Bits.AutoShot() && fixture.Bits.NotMoving() && fixture.Player.MinRange() == 15,
+            "A Hunter re-acquiring a ranged threat faces it, stops closing and starts Auto Shot.");
+
+        fixture.Config.Approach.ResetCooldown();
+        fixture.Backend.Pressed.Clear();
+        fixture.Provider.Data[0]++;
+        tick.Update(fixture.Provider);
+        combat.Update();
+        Assert(fixture.Backend.Pressed.Count == 0, "A Hunter already shooting does not repeatedly interact.");
+
+        fixture.Player.LastUIError = UI_ERROR.ERR_BADATTACKFACING;
+        combat.Update();
+        Assert(fixture.Backend.Pressed.SequenceEqual([ConsoleKey.Home, fixture.Config.ForwardKey]) && fixture.Bits.NotMoving(),
+            "A ranged facing error re-aims without restarting Auto Shot or closing to melee.");
+
+        fixture.Config.Approach.ResetCooldown();
+        fixture.Backend.Pressed.Clear();
+        fixture.Provider.Data[49] = 50045; // Beyond Auto Shot range.
+        fixture.Player.LastUIError = UI_ERROR.ERR_BADATTACKFACING;
+        combat.Update();
+        Assert(fixture.Backend.Pressed.Count == 0, "Ranged facing leaves an out-of-range target to the approach goal.");
+
+        fixture.Provider.Data[49] = 20015;
+        fixture.Provider.Data[8] &= ~(1 << 16);
+        fixture.Bits.Update(fixture.Provider);
+        Action<ConsoleKey> onPress = fixture.Backend.OnPress;
+        fixture.Backend.OnPress = key =>
+        {
+            if (key != ConsoleKey.D3)
+                onPress(key);
+        };
+        Assert(!casting.Cast(autoShot, () => false) && autoShot.RetryDelayRemainingMs > 0 &&
+            fixture.Backend.Pressed.SequenceEqual([ConsoleKey.D3, ConsoleKey.Home, fixture.Config.ForwardKey]),
+            "An unconfirmed Auto Shot re-aims at range and defers the retry.");
+
+        fixture.Config.Approach.ResetCooldown();
+        fixture.Config.StopAttack.ConsoleKey = ConsoleKey.Delete;
+        fixture.Backend.Pressed.Clear();
+        fixture.Provider.Data[49] = 10008; // Range band says shootable, but the client rejects the shot.
+        fixture.Backend.OnPress = key =>
+        {
+            if (key == ConsoleKey.D3)
+            {
+                fixture.Provider.Data[47] = 1;
+                fixture.Provider.Data[52] = (int)UI_ERROR.SPELL_FAILED_TOO_CLOSE;
+                fixture.Player.Update(fixture.Provider);
+                fixture.Provider.Data[52] = 0;
+            }
+            else if (key == ConsoleKey.Delete)
+            {
+                fixture.Provider.Data[8] &= ~(1 << 16);
+                fixture.Bits.Update(fixture.Provider);
+            }
+            else
+            {
+                onPress(key);
+            }
+        };
+        Assert(!casting.Cast(autoShot, () => false) && fixture.Backend.Pressed.SequenceEqual([ConsoleKey.D3]),
+            "The client's too-close error suppresses ranged re-aiming and immediate cast retries.");
+
+        fixture.Provider.Data[8] |= 1 << 16; // A pending auto-repeat must be stopped before moving in.
+        fixture.Bits.Update(fixture.Provider);
+        fixture.Backend.Pressed.Clear();
+        combat.Update();
+        autoShot.DelayUnconfirmedRetry(0);
+        fixture.Provider.Data[0]++;
+        tick.Update(fixture.Provider);
+        combat.Update();
+        Assert(fixture.Backend.Pressed.SequenceEqual([ConsoleKey.Delete, ConsoleKey.Home]),
+            "Too-close recovery stops Auto Shot, closes on the same target and holds fire while closing.");
+
+        fixture.Backend.Pressed.Clear();
+        fixture.Provider.Data[49] = 5000;
+        fixture.Provider.Data[0]++;
+        tick.Update(fixture.Provider);
+        combat.Update();
+        Assert(fixture.Backend.Pressed.SequenceEqual([fixture.Config.ForwardKey, ConsoleKey.F8]) && fixture.Bits.NotMoving(),
+            "Entering melee stops the approach and resumes melee attacks.");
+
+        fixture.Backend.Pressed.Clear();
+        fixture.Config.StopAttack.ResetCooldown();
+        fixture.Provider.Data[8] |= 1 << 16;
+        fixture.Bits.Update(fixture.Provider);
+        fixture.Provider.Data[47]++;
+        fixture.Provider.Data[52] = (int)UI_ERROR.SPELL_FAILED_TOO_CLOSE;
+        fixture.Player.Update(fixture.Provider);
+        combat.Update();
+        Assert(fixture.Backend.Pressed.SequenceEqual([ConsoleKey.Delete, ConsoleKey.F8]) && fixture.Bits.NotMoving(),
+            "A too-close warning at 0-5 yards switches straight to melee without moving.");
     }
 
     private static GoapGoal Selected(GoapGoal[] goals, BitVector32 world)

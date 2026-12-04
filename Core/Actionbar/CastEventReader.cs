@@ -133,7 +133,7 @@ public sealed class CastEventReader : IReader
         CODE_CAST_SENT => UI_ERROR.CAST_SENT,
         CODE_CAST_START => UI_ERROR.CAST_START,
         CODE_CAST_SUCCESS => UI_ERROR.CAST_SUCCESS,
-        // Errors 1..18 in the addon's errorList line up 1:1 with the
+        // Errors in the addon's errorList line up 1:1 with the
         // small UI_ERROR enum values on this side (UI_ERROR.cs).
         _ => (UI_ERROR)rawCode
     };

@@ -144,6 +144,44 @@ public sealed partial class CastingHandler
         }
     }
 
+    internal bool TryFaceHunterRangedTarget(int targetGuid, CancellationToken token = default)
+    {
+        if (playerReader.Class != UnitClass.Hunter || !bits.Ammo() ||
+            !combatLog.PlayerOrPetCombat() || bits.Dead() || token.IsCancellationRequested ||
+            targetGuid == 0 || playerReader.TargetGuid != targetGuid ||
+            !bits.Target_Alive() || !bits.Target_Hostile() ||
+            playerReader.IsInMeleeRange() || !playerReader.WithInCombatRange() ||
+            playerReader.IsCasting() || bits.SoftInteract_CombatBlocker() ||
+            !approachThrottle.ShouldPress())
+        {
+            return false;
+        }
+
+        // Interact turns toward the target and may start running. Cancel that
+        // movement once the heading settles so shots can start at range.
+        if (playerReader.LastUIError == UI_ERROR.ERR_BADATTACKFACING)
+            playerReader.LastUIError = UI_ERROR.NONE;
+        input.PressApproach(token);
+        try
+        {
+            wait.Update(token);
+            wait.AfterEquals(Max(SPELL_QUEUE_HALF, playerReader.SpellQueueTimeMs), 2, playerReader._Direction);
+        }
+        finally
+        {
+            stopMoving.StopForward();
+        }
+        approachThrottle.OnPressed();
+        wait.Until(SPELL_QUEUE_HALF, () => bits.NotMoving() || token.IsCancellationRequested);
+        return true;
+    }
+
+    internal void ApproachHunterMeleeTarget()
+    {
+        if (!playerReader.IsCasting() && !bits.SoftInteract_CombatBlocker())
+            PressApproachThrottled();
+    }
+
     private int PressKeyAction(KeyAction item, CancellationToken token)
     {
         playerReader.LastUIError = UI_ERROR.NONE;
@@ -218,6 +256,7 @@ public sealed partial class CastingHandler
         bool beforeUsable = usableAction.Is(item);
         bool beforeAction = currentAction.Is(item);
         bool wasAutoRepeating = AutoRepeatActive(item);
+        int hunterTargetGuid = playerReader.Class == UnitClass.Hunter ? playerReader.TargetGuid : 0;
 
         int castEventSequence = castEventReader.Sequence;
         int pressMs = PressKeyAction(item, token);
@@ -248,7 +287,8 @@ public sealed partial class CastingHandler
         {
             observedAction = currentAction.Is(item);
             return observedAction || ConfirmedInstant() ||
-                HasFreshCastEvent(item, beforeCastEventTime) || token.IsCancellationRequested;
+                HasFreshCastEvent(item, beforeCastEventTime) || playerReader.TargetTooClose(hunterTargetGuid) ||
+                token.IsCancellationRequested;
         }
 
         float elapsedMs = wait.Until(
@@ -258,6 +298,9 @@ public sealed partial class CastingHandler
 
         if (token.IsCancellationRequested)
             return CastResult.TokenInterrupted;
+
+        if (playerReader.TargetTooClose(hunterTargetGuid))
+            return CastResult.UIError;
 
         if (DEBUG && Log && item.Log)
             LogInstantInput(logger, item.Name, pressMs,
@@ -853,7 +896,18 @@ public sealed partial class CastingHandler
             ? CastCastbar
             : CastInstant;
 
+        int targetGuid = playerReader.TargetGuid;
+        int beforeCastEventTime = playerReader.UIErrorTime.Value;
         CastResult result = castStrategy(item, token);
+        if (playerReader.Class == UnitClass.Hunter && targetGuid != 0 && playerReader.TargetGuid == targetGuid &&
+            (playerReader.TargetTooClose(targetGuid) ||
+                (result == CastResult.UIError && playerReader.CastState == UI_ERROR.SPELL_FAILED_TOO_CLOSE &&
+                    HasFreshCastEvent(item, beforeCastEventTime))))
+        {
+            playerReader.RecordUIError(UI_ERROR.SPELL_FAILED_TOO_CLOSE, targetGuid);
+            item.DelayUnconfirmedRetry(UNCONFIRMED_RETRY_DELAY_MS);
+            return false;
+        }
         if (result == CastResult.UIError && !token.IsCancellationRequested)
         {
             LogFailedAttemptTryAgain(logger, item.Name);
@@ -866,7 +920,25 @@ public sealed partial class CastingHandler
         if (result != CastResult.Success)
         {
             if (DeferUnconfirmedCast(item, result))
+            {
+                if (item.Name.Equals("Auto Shot", StringComparison.OrdinalIgnoreCase))
+                    TryFaceHunterRangedTarget(targetGuid, token);
+
+                // A rejected next-swing attack can produce no cast event and
+                // exit before its usual interact keepalive. Re-face the same
+                // target while keeping the normal retry delay.
+                if (item.AfterCastWaitSwing && !token.IsCancellationRequested &&
+                    combatLog.PlayerOrPetCombat() && !bits.Dead() &&
+                    targetGuid != 0 && playerReader.TargetGuid == targetGuid &&
+                    bits.Target_Alive() && bits.Target_Hostile() &&
+                    playerReader.IsInMeleeRange() && !playerReader.IsCasting() &&
+                    !bits.SoftInteract_CombatBlocker())
+                {
+                    PressApproachThrottled();
+                }
+
                 return false;
+            }
 
             if (result == CastResult.TokenInterrupted && item.CancelOnInterrupt)
             {

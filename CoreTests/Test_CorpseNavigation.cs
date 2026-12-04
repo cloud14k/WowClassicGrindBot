@@ -556,9 +556,11 @@ internal static class Test_CorpseNavigation
         Set(agent, "pendingCorpses", Activator.CreateInstance(typeof(GoapAgent).GetField("pendingCorpses", Private).FieldType));
         Action credit = (Action)Delegate.CreateDelegate(typeof(Action), agent, typeof(GoapAgent).GetMethod("OnKillCredit", Private));
         Action<int> observed = typeof(GoapAgent).GetMethod("OnTargetDeathObserved", Private).CreateDelegate<Action<int>>(agent);
+        Action<int> reported = typeof(GoapAgent).GetMethod("OnTargetCorpseReported", Private).CreateDelegate<Action<int>>(agent);
         f.Base.CombatLog.Reset();
         f.Base.CombatLog.KillCredit += credit;
         f.Base.CombatLog.TargetDeathObserved += observed;
+        f.Base.CombatLog.TargetCorpseReported += reported;
         try
         {
             f.DeadTarget(666);
@@ -655,11 +657,37 @@ internal static class Test_CorpseNavigation
             loot.OnEnter();
             Check(state.RecentlyLooted.Contains(892) && state.LootableCorpseCount == 0,
                 "Loot reacquires the exact corpse through the last-target binding after it disappears");
+
+            f.Base.SetTarget(893, true, true);
+            Call(agent, "ObserveCorpseTarget", true, true);
+            f.Base.SetTarget(0, false, false);
+            f.Base.Provider.Data[99] = (7 << 20) | (3 << 10);
+            f.Base.Provider.Data[98] = 894;
+            f.Base.CombatLog.Update(f.Base.Provider);
+            Call(agent, "DrainCorpses");
+            Check(routeInfo.PoiList.Count == 2, "An addon report for a different GUID cannot queue a corpse");
+
+            f.Base.Provider.Data[98] = 893;
+            f.Base.CombatLog.Update(f.Base.Provider);
+            f.Base.CombatLog.Update(f.Base.Provider);
+            Call(agent, "DrainCorpses");
+            Check(stats.Kills == 2 && routeInfo.PoiList.Count == 3 &&
+                ((CorpseEvent)Call(loot, "GetClosestCorpse")).PackedGuid == 893,
+                "An addon report for the recently engaged GUID queues one corpse without experience or kill credit");
+
+            f.Base.CombatLog.DeadGuid.ForceUpdate(893);
+            credit();
+            Call(agent, "DrainCorpses");
+            Check(stats.Kills == 3 && routeInfo.PoiList.Count == 3,
+                "Normal kill credit still counts after an addon report without adding another corpse");
         }
         finally
         {
             f.Base.CombatLog.KillCredit -= credit;
             f.Base.CombatLog.TargetDeathObserved -= observed;
+            f.Base.CombatLog.TargetCorpseReported -= reported;
+            f.Base.Provider.Data[98] = 0;
+            f.Base.Provider.Data[99] = 0;
         }
     }
 

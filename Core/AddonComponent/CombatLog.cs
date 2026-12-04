@@ -15,6 +15,9 @@ public sealed class CombatLog : IReader
     private readonly AddonBits bits;
     private readonly ILogger<CombatLog>? logger;
     private readonly HashSet<int> observedTargetDeaths = [];
+    // Addon message command 7 uses cells 98/99 to send one packed corpse GUID.
+    private const int OBSERVED_CORPSE_META = (7 << 20) | (3 << 10);
+    private readonly QueueValueTracker observedCorpseReports = new();
 
     private bool wasInCombat;
 
@@ -22,6 +25,7 @@ public sealed class CombatLog : IReader
 
     public event Action? KillCredit;
     public event Action<int>? TargetDeathObserved;
+    public event Action<int>? TargetCorpseReported;
     public event Action? PlayerDeath;
     public event Action? TargetEvade;
 
@@ -118,6 +122,7 @@ public sealed class CombatLog : IReader
         wasInCombat = false;
         petTargetGuid = 0;
         observedTargetDeaths.Clear();
+        observedCorpseReports.Reset();
 
         DamageDone.Clear();
         DamageTaken.Clear();
@@ -225,6 +230,11 @@ public sealed class CombatLog : IReader
                 }
             }
         }
+
+        int reportedCorpse = reader.Data.Length > 99 && reader.GetInt(99) == OBSERVED_CORPSE_META
+            ? reader.GetInt(98) : 0;
+        if (observedCorpseReports.TryConsume(reportedCorpse))
+            TargetCorpseReported?.Invoke(reportedCorpse);
 
         // Evaluated after the dead handling above, which is what takes a killed mob
         // back out of DamageDone / DamageTaken and so ends a pet only fight.

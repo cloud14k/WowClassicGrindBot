@@ -298,6 +298,7 @@ DataToColor.EnemySummonQueue = DataToColor.TimedQueue:new(COMBAT_LOG_ITERATION_F
 
 -- Unified TextQueue for UTF-8 text transfer (totem names, target names, chat, etc.)
 DataToColor.TextQueue = DataToColor.TimedQueue:new(CHAT_ITERATION_FRAME_CHANGE_RATE, nil)
+DataToColor.ObservedCorpseQueue = DataToColor.TimedQueue:new(FRAME_CHANGE_RATE * 4, 0, FRAME_CHANGE_RATE * 4)
 local textQueueHead = 0
 local textQueueCurrentEntry = nil
 
@@ -309,6 +310,8 @@ local TEXT_CMD_CHAT_EMOTE = 3
 local TEXT_CMD_CHAT_PARTY = 4
 local TEXT_CMD_TARGET_NAME = 5
 local TEXT_CMD_TOTEM_NAME = 6
+-- Command 7 carries one packed GUID instead of three UTF-8 bytes.
+local OBSERVED_CORPSE_META = 7 * 1048576 + 3 * 1024
 
 -- Export for other files
 DataToColor.TextCommand = {
@@ -419,7 +422,8 @@ function DataToColor:RegisterSlashCommands()
     DataToColor:RegisterChatCommand('tw14kkilldiag', function()
         local d = DataToColor.KillEventDiag or {}
         DataToColor:Print(string.format(
-            "KillDiag v11 targetEvent=%s targetDeaths=%d pollDeaths=%d targetCredited=%d targetIgnored=%d lastTarget=%s queuedGuid=%d pixel66Guid=%d pixel66Emits=%d pixel66Tick=%d pendingGuid=%d cachedGuid=%s world=%d native=%d path=%s registered=%s regError=%s api=%s cbArgs=%d handler=%d npc=%d playerHit=%d petHit=%d deaths=%d credited=%d uncredited=%d lastNpc=%s guid=%s lastDeath=%s eligible=%s",
+            "KillDiag v12 observedQueued=%d observedGuid=%d targetEvent=%s targetDeaths=%d pollDeaths=%d targetCredited=%d targetIgnored=%d lastTarget=%s queuedGuid=%d pixel66Guid=%d pixel66Emits=%d pixel66Tick=%d pendingGuid=%d cachedGuid=%s world=%d native=%d path=%s registered=%s regError=%s api=%s cbArgs=%d handler=%d npc=%d playerHit=%d petHit=%d deaths=%d credited=%d uncredited=%d lastNpc=%s guid=%s lastDeath=%s eligible=%s",
+            d.observedCorpseReports or 0, d.lastObservedCorpseGuid or 0,
             tostring(d.targetDiedRegistered or false), d.targetDeaths or 0, d.targetPollDeaths or 0,
             d.targetDeathsCredited or 0, d.targetDeathsIgnored or 0,
             tostring(d.lastTargetDeathGUID or "none"),
@@ -556,6 +560,8 @@ function DataToColor:Reset()
     DataToColor.map = DataToColor.GetBestMapForUnit(DataToColor.C.unitPlayer)
 
     DataToColor.eligibleKillCredit = {}
+    DataToColor.liveTargetForCorpse = nil
+    DataToColor.lastReportedCorpseGUID = nil
 
     DataToColor.globalTime = 0
     DataToColor.lastLoot = 0
@@ -643,6 +649,7 @@ function DataToColor:ClearAllQueues()
     DataToColor.CombatMissTypeQueue:clear()
     DataToColor.EnemySummonQueue:clear()
     DataToColor.TextQueue:clear()
+    DataToColor.ObservedCorpseQueue:clear()
     DataToColor.bindingQueue:clear()
     DataToColor.actionBarTextureQueue:clear()
     DataToColor.actionBarMacroQueue:clear()
@@ -1583,8 +1590,13 @@ function DataToColor:CreateFrames()
             Pixel(int, lootItemCount * 10 + DataToColor.lastLoot, 97)
 
             -- TextQueue output (UTF-8 text transfer for totem names, chat, etc.)
+            -- Send corpse reports between messages so they cannot interrupt a text message.
+            local corpseGuid = textQueueCurrentEntry == nil and DataToColor.ObservedCorpseQueue:shift(globalTick) or 0
             local textEntry = DataToColor.TextQueue:peek()
-            if not textEntry then
+            if corpseGuid > 0 then
+                Pixel(int, corpseGuid, 98)
+                Pixel(int, OBSERVED_CORPSE_META, 99)
+            elseif not textEntry then
                 Pixel(int, 0, 98)
                 Pixel(int, 0, 99)
                 textQueueHead = 0

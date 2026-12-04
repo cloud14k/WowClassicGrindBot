@@ -238,6 +238,19 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
 
     private UI_ERROR UIError => (UI_ERROR)reader.GetInt(52);
     public UI_ERROR LastUIError { get; set; }
+    private int lastUIErrorTargetGuid;
+    private long lastTooCloseAt;
+
+    internal void RecordUIError(UI_ERROR error, int targetGuid)
+    {
+        lastUIErrorTargetGuid = targetGuid;
+        if (error == UI_ERROR.SPELL_FAILED_TOO_CLOSE)
+            lastTooCloseAt = Stopwatch.GetTimestamp();
+        LastUIError = error;
+    }
+
+    internal bool TargetTooClose(int guid) => guid != 0 && guid == lastUIErrorTargetGuid &&
+        LastUIError == UI_ERROR.SPELL_FAILED_TOO_CLOSE && Stopwatch.GetElapsedTime(lastTooCloseAt).TotalMilliseconds < 1000;
 
     public int SpellBeingCast => RestrictedToZero(reader.GetInt(53));
     public bool IsCasting() => SpellBeingCast != 0;
@@ -414,8 +427,9 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
 
         UIErrorTime.Update(reader);
 
-        if (UIError != UI_ERROR.NONE)
-            LastUIError = UIError;
+        UI_ERROR error = UIError;
+        if (error != UI_ERROR.NONE)
+            RecordUIError(error, TargetGuid);
 
         int currentHealth = HealthPercent();
         if (currentHealth < previousHealthPercent && previousHealthPercent > 0)
@@ -441,6 +455,7 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
         LootEvent.Reset();
         LootWindowCount.Reset();
         UIErrorTime.Reset();
+        lastUIErrorTargetGuid = 0;
 
         GCD.Reset();
     }

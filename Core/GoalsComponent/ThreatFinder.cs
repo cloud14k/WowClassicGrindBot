@@ -59,9 +59,8 @@ public sealed class ThreatFinder
             if (bits.Target_Alive() && bits.Target_Hostile() &&
                 playerReader.TargetGuid != playerReader.PetGuid)
             {
-                ResetCooldowns(resetOnNewTarget);
-                ResetSearchFallback();
                 logger.LogInformation("Found new target by pet.");
+                PrepareAcquiredThreat(resetOnNewTarget);
                 return;
             }
 
@@ -93,11 +92,8 @@ public sealed class ThreatFinder
             if (bits.TargetTarget_PlayerOrPet() ||
                 combatLog.DamageTaken.Contains(playerReader.TargetGuid))
             {
-                ResetCooldowns(resetOnNewTarget);
-                ResetSearchFallback();
-
                 logger.LogWarning("Found new target!");
-                wait.Update();
+                PrepareAcquiredThreat(resetOnNewTarget);
                 return;
             }
         }
@@ -127,6 +123,20 @@ public sealed class ThreatFinder
     private void ResetSearchFallback()
     {
         failedSearches = 0;
+    }
+
+    private void PrepareAcquiredThreat(ReadOnlySpan<KeyAction> combatSequence)
+    {
+        ResetCooldowns(combatSequence);
+        ResetSearchFallback();
+
+        // A threat already in melee goes straight to Combat, skipping the
+        // interact that normally faces the target in ApproachTargetGoal.
+        bool interacted = playerReader.IsInMeleeRange() && !playerReader.IsCasting() &&
+            !bits.SoftInteract_CombatBlocker() && input.PressedApproachOnCooldown();
+        wait.Update();
+        if (interacted)
+            wait.AfterEquals(playerReader.SpellQueueTimeMs, 2, playerReader._Direction);
     }
 
     private static void ResetCooldowns(ReadOnlySpan<KeyAction> span)

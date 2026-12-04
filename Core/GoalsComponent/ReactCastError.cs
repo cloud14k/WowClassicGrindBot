@@ -194,6 +194,12 @@ public sealed partial class ReactCastError
                 if (!TurnWithInteract(value))
                     TurnAround(value);
 
+                if (playerReader.Class == UnitClass.Hunter && !playerReader.IsInMeleeRange() &&
+                    playerReader.WithInCombatRange())
+                {
+                    stopMoving.StopForward();
+                }
+
                 if (!wasAnyAuto)
                     input.PressStopAttack();
 

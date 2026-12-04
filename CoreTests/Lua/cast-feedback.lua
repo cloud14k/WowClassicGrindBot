@@ -19,10 +19,13 @@ local env = setmetatable({
     COMBATLOG_OBJECT_TYPE_GUARDIAN = 8,
     bit = { band = function() return 0 end },
     GetInventorySlotInfo = function() return 0 end,
+    SPELL_FAILED_TOO_CLOSE = "目标过于接近",
+    UIErrorsFrame = { AddMessage = function() end },
     issecretvalue = function(value) return value == secret end,
     IsCurrentAction = function(slot) return slot == 1 and secret or false end,
     IsAutoRepeatAction = function(slot) return slot == 2 end
 }, { __index = _G })
+env._G = env
 local function loadAddonFile(file)
     local chunk = assert(loadfile("Addons/DataToColor/" .. file))
     setfenv(chunk, env)
@@ -53,5 +56,11 @@ assert(addon.castFeedbackRestricted and #queued == 2)
 loadAddonFile("Query.lua")
 addon.castFeedbackRestricted = false
 assert(addon:isCurrentAction(1, 2) == 2 and addon.castFeedbackRestricted)
+
+addon:InitializeErrorLists()
+addon:OnUIErrorMessage(nil, env.SPELL_FAILED_TOO_CLOSE)
+assert(addon.uiErrorMessage == 19, "Too-close UI text maps to the bot's error code")
+addon:OnUnitSpellCastFailed("UNIT_SPELLCAST_FAILED", "player", "cast", 75)
+assert(queued[3] == 19 * 65536 + 75, "Too-close Auto Shot error is published with its spell ID")
 
 print("Cast feedback regression: PASS")
