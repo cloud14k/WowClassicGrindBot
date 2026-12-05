@@ -13,7 +13,7 @@ namespace Core.Goals;
 public sealed class CombatGoal : GoapGoal, IGoapEventListener
 {
     public const int COMBAT_TIMEOUT_MS = 180_000;
-    private const int HUNTER_CLOSE_RECOVERY_MS = 2000;
+    private const int HUNTER_CLOSE_RECOVERY_MS = 8000;
 
     public override float Cost => 4f;
     public override bool CanRun() => bits.Target_Alive();

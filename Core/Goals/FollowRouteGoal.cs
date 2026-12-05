@@ -223,8 +223,7 @@ public sealed class FollowRouteGoal : GoapGoal, IGoapEventListener, IRouteProvid
         JoinSideActivityThread();
         sideActivityManualReset.Reset();
 
-        if (!targetBlacklist.Is())
-            navigation.StopMovement();
+        navigation.StopMovement();
 
         navigation.Stop();
 

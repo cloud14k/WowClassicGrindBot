@@ -191,8 +191,10 @@ public sealed partial class PlayerReader : IMouseOverReader, IReader
 
     public SpellInRange SpellInRange { get; }
     public bool WithInPullRange() => SpellInRange.WithinPullRange(this, Class);
-    public bool WithInCombatRange() => SpellInRange.WithinCombatRange(this, Class);
-    public bool OutOfCombatRange() => !SpellInRange.WithinCombatRange(this, Class);
+    public bool WithInCombatRange() => SpellInRange.WithinCombatRange(this, Class) ||
+        (Class == UnitClass.Hunter && bits.Combat() && MinRange() >= 5 && MinRange() < 8 &&
+         MaxRange() >= MinRange() && MaxRange() <= 10);
+    public bool OutOfCombatRange() => !WithInCombatRange();
 
     // TargetLevel * 100 + TargetClass
     public int TargetLevel => reader.GetInt(43) / 100;

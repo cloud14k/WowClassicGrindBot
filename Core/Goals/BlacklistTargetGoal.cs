@@ -1,4 +1,6 @@
-﻿namespace Core.Goals;
+﻿using System;
+
+namespace Core.Goals;
 
 public sealed class BlacklistTargetGoal : GoapGoal
 {
@@ -9,6 +11,8 @@ public sealed class BlacklistTargetGoal : GoapGoal
     private readonly ConfigurableInput input;
     private readonly Wait wait;
     private readonly IBlacklist targetBlacklist;
+    private const int ClearRetryIntervalMs = 500;
+    private long nextClearAt;
 
     public BlacklistTargetGoal(PlayerReader playerReader,
         AddonBits bits,
@@ -32,6 +36,7 @@ public sealed class BlacklistTargetGoal : GoapGoal
 
     public override void OnEnter()
     {
+        input.StopForward(true);
         if (playerReader.PetTarget() ||
             playerReader.IsCasting() ||
             bits.Any_AutoAttack())
@@ -39,6 +44,18 @@ public sealed class BlacklistTargetGoal : GoapGoal
             input.PressStopAttack();
         }
 
+        ClearTarget();
+    }
+
+    public override void Update()
+    {
+        if (Environment.TickCount64 >= nextClearAt && bits.Target() && targetBlacklist.Is())
+            ClearTarget();
+    }
+
+    private void ClearTarget()
+    {
+        nextClearAt = Environment.TickCount64 + ClearRetryIntervalMs;
         input.PressClearTarget();
         wait.Update();
     }

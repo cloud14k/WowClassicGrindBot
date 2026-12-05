@@ -28,6 +28,7 @@ internal static class Test_GoalLiveness
         StandalonePathSelection();
         ProfileClassValidation();
         TargetLevelFiltering();
+        BlacklistedTargetRecovery();
         WaitDeadlines();
         ApproachRequiresSustainedInactivity();
         Test_ProbeBarReader.Run();
@@ -46,6 +47,34 @@ internal static class Test_GoalLiveness
         SoftTargetRecovery();
         ControlledCastRecovery();
         Console.WriteLine("Goal liveness regression: PASS");
+    }
+
+    private sealed class AlwaysBlacklist : IBlacklist
+    {
+        public bool Is() => true;
+    }
+
+    private static void BlacklistedTargetRecovery()
+    {
+        using Test_CombatRecovery.Fixture f = new();
+        f.SetTarget(987, true, false);
+        BlacklistTargetGoal goal = new(f.Player, f.Bits, f.Input, new AlwaysBlacklist(), f.Wait);
+        f.Input.StartForward(true);
+        goal.OnEnter();
+        Assert(!f.Input.IsKeyDown(f.Config.ForwardKey) && f.Backend.Pressed.Count(k => k == ConsoleKey.Delete) == 1,
+            "Blacklisted target handling releases forward and attempts to clear the target");
+        goal.Update();
+        Assert(f.Backend.Pressed.Count(k => k == ConsoleKey.Delete) == 1,
+            "A failed target clear is not retried every tick");
+        Set(goal, "nextClearAt", 0L);
+        goal.Update();
+        Assert(f.Backend.Pressed.Count(k => k == ConsoleKey.Delete) == 2,
+            "A target that remains blacklisted is cleared again after the retry interval");
+        f.SetTarget(0, false, false);
+        Set(goal, "nextClearAt", 0L);
+        goal.Update();
+        Assert(f.Backend.Pressed.Count(k => k == ConsoleKey.Delete) == 2,
+            "Clearing stops once the target disappears");
     }
 
     private static void ProfileClassValidation()
@@ -138,7 +167,10 @@ internal static class Test_GoalLiveness
         Assert(f.Player.WithInCombatRange() && f.Player.WithInPullRange(),
             "A known Forever Hunter range band allows ranged combat without spell-range flags");
         f.Provider.Data[49] = 8005;
-        Assert(!f.Player.WithInCombatRange(), "The Hunter range fallback rejects 5–8 yards");
+        Assert(f.Player.WithInCombatRange(), "An in-combat Hunter keeps control while closing the 5–8 yard gap");
+        f.Provider.Data[8] &= ~(1 << 14);
+        f.Bits.Update(f.Provider);
+        Assert(!f.Player.WithInCombatRange(), "An out-of-combat Hunter still approaches the 5–8 yard gap");
         f.Provider.Data[49] = 0;
         Assert(!f.Player.WithInCombatRange(), "The Hunter range fallback rejects unknown distance");
 
@@ -621,7 +653,14 @@ internal static class Test_GoalLiveness
             realPath.Init(new RecordInt(0), f.Player, 0);
             FollowRouteGoal realGoal = new(20, realPath, NullLogger<FollowRouteGoal>.Instance,
                 f.Input, f.Wait, f.Player, f.Bits, f.Config, real, f.Finder, new NoMount(),
-                null, new NoBlacklist(), null, null, pathOnly: true);
+                null, new AlwaysBlacklist(), null, null, pathOnly: true);
+            f.Input.StartForward(true);
+            // This path-only fixture has no target finder; cleanup reaches it
+            // after stopping navigation and therefore throws as expected.
+            AssertThrows<NullReferenceException>(realGoal.OnExit,
+                "Route cleanup reaches the omitted target finder after stopping navigation");
+            Assert(!f.Input.IsKeyDown(f.Config.ForwardKey),
+                "Leaving a route releases forward even when the target is blacklisted");
             real.SetWayPoints(realPath.Path);
             Set(real, "failedAttempt", 2);
             real.Stop();

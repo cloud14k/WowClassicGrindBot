@@ -48,7 +48,7 @@
         </div>
     }
     <div class="row">
-        @if (AddonConfig.Exists() && FrameConfig.Exists())
+        @if (botController is not ConfigBotController && AddonConfig.Exists() && FrameConfig.Exists())
         {
             <div class="col-sm main-layout">
                 <div class="top-section">
@@ -120,8 +120,12 @@
         {
             <AddonConfiguration />
         }
-        else if (!FrameConfig.Exists())
+        else if (botController is ConfigBotController || !FrameConfig.Exists())
         {
+            @if (FrameConfig.Exists())
+            {
+                <div class="alert alert-warning" role="alert">当前画面校准与游戏窗口或插件版本不匹配。请确认游戏窗口已正常打开；如有必要，请重新校准，然后重启服务。</div>
+            }
             <FrameConfiguration />
         }
     </div>

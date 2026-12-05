@@ -122,9 +122,42 @@ internal static class Test_CombatRecovery
         Assert(fixture.Backend.Pressed.SequenceEqual([ConsoleKey.Tab, ConsoleKey.Home]),
             "Combat recovery interacts with a melee threat before handing it to CombatGoal.");
 
+        InterruptedSkinningYields();
         UnconfirmedMeleeSwing();
         HunterRangedFacing();
         Console.WriteLine("Combat recovery regression: PASS");
+    }
+
+    private static void InterruptedSkinningYields()
+    {
+        using Fixture f = new();
+        using CancellationTokenSource<GoapAgent> session = new();
+        using BagReader bag = new(null, new EquipmentReader(null));
+        EquipmentReader equipment = new(null);
+        f.Config.Skin = true;
+        GoapAgentState state = new() { GatherableCorpseCount = 1 };
+        using SkinningGoal skin = new(NullLogger<SkinningGoal>.Instance, f.Input, f.Player,
+            f.CombatLog, bag, equipment, f.Bits, f.Wait,
+            new StopMoving(f.ProcessInput, f.Player, session, f.Bits), null, null,
+            state, f.Config, session);
+        FindThreatGoal recovery = new(f.Finder, f.Config, f.CombatLog);
+        BitVector32 world = new(1 << (int)GoapKey.incombat);
+        world[1 << (int)GoapKey.shouldgather] = true;
+        Assert(Selected([skin, recovery], world) == skin,
+            "Normal skinning remains available while the combat flag lingers.");
+
+        typeof(SkinningGoal).GetMethod("ExitInterruptOrFailed", BindingFlags.Instance | BindingFlags.NonPublic)
+            .Invoke(skin, [true]);
+        Assert(state.GatherableCorpseCount == 1 && Selected([skin, recovery], world) == recovery,
+            "Interrupted skinning retains the corpse and yields to threat recovery without damage events.");
+        typeof(SkinningGoal).GetField("interruptedAt", BindingFlags.Instance | BindingFlags.NonPublic)
+            .SetValue(skin, System.Diagnostics.Stopwatch.GetTimestamp() - 2 * System.Diagnostics.Stopwatch.Frequency);
+        Assert(!skin.CanRun(), "Skinning stays suspended while combat continues.");
+        f.Provider.Data[8] &= ~(1 << 14);
+        f.Bits.Update(f.Provider);
+        Assert(skin.CanRun(), "Skinning can resume after combat ends.");
+        world[1 << (int)GoapKey.dangercombat] = true;
+        Assert(Selected([skin], world) == null, "Incoming damage prevents a new skinning attempt.");
     }
 
     private static void UnconfirmedMeleeSwing()
@@ -145,9 +178,24 @@ internal static class Test_CombatRecovery
         fixture.Provider.Data[96] = 4000030;
 
         KeyAction raptor = new() { Name = "Raptor Strike", ConsoleKey = ConsoleKey.D4, AfterCastWaitSwing = true };
+        System.Diagnostics.Stopwatch turning = new();
+        using Timer turnFrames = new(_ =>
+        {
+            if (turning.IsRunning && turning.ElapsedMilliseconds < 180)
+                fixture.Provider.Data[3] += 10000;
+        }, null, 0, 10);
+        fixture.Backend.OnPress = key =>
+        {
+            if (key == ConsoleKey.Home)
+            {
+                fixture.Provider.Data[3] += 10000;
+                turning.Start();
+            }
+        };
         Assert(!casting.Cast(raptor, () => false) && raptor.RetryDelayRemainingMs > 0 &&
             fixture.Backend.Pressed.SequenceEqual([ConsoleKey.Delete, ConsoleKey.D4, ConsoleKey.Home]),
             "A next-swing attack without feedback re-faces the target and defers the retry.");
+        Assert(turning.ElapsedMilliseconds >= 180, "Combat waits for the interact turn to settle before issuing another action.");
 
         fixture.Config.Approach.ResetCooldown();
         fixture.Backend.Pressed.Clear();
@@ -253,6 +301,10 @@ internal static class Test_CombatRecovery
         Assert(!casting.Cast(autoShot, () => false) && autoShot.RetryDelayRemainingMs > 0 &&
             fixture.Backend.Pressed.SequenceEqual([ConsoleKey.D3, ConsoleKey.Home, fixture.Config.ForwardKey]),
             "An unconfirmed Auto Shot re-aims at range and defers the retry.");
+
+        fixture.Provider.Data[49] = 10005;
+        Assert(fixture.Player.WithInCombatRange(),
+            "The planner keeps CombatGoal active for a Hunter in the 5–10 yard gap.");
 
         fixture.Config.Approach.ResetCooldown();
         fixture.Config.StopAttack.ConsoleKey = ConsoleKey.Delete;

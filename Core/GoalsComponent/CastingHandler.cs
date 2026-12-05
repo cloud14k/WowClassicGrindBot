@@ -934,7 +934,21 @@ public sealed partial class CastingHandler
                     playerReader.IsInMeleeRange() && !playerReader.IsCasting() &&
                     !bits.SoftInteract_CombatBlocker())
                 {
-                    PressApproachThrottled();
+                    if (approachThrottle.ShouldPress())
+                    {
+                        float directionBefore = playerReader.Direction;
+                        input.PressApproach(token);
+                        wait.Update(token);
+                        float turnStart = wait.UntilCount(5, () =>
+                            playerReader.Direction != directionBefore || token.IsCancellationRequested ||
+                            playerReader.TargetGuid != targetGuid || !bits.Target_Alive());
+                        if (turnStart >= 0 && playerReader.Direction != directionBefore &&
+                            !token.IsCancellationRequested && playerReader.TargetGuid == targetGuid && bits.Target_Alive())
+                        {
+                            wait.AfterEquals(1000, 4, playerReader._Direction);
+                        }
+                        approachThrottle.OnPressed();
+                    }
                 }
 
                 return false;

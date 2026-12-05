@@ -6,6 +6,7 @@ using SharedLib.NpcFinder;
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 
 namespace Core.Goals;
@@ -36,6 +37,8 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
     private readonly CancellationToken token;
 
     private bool canRun;
+    private bool interruptedByCombat;
+    private long interruptedAt;
     private bool skinningToolWarningLogged;
     private int bagHashNewOrStackGain;
 
@@ -73,7 +76,7 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
         equipmentReader.OnEquipmentChanged -= EquipmentReader_OnEquipmentChanged;
         equipmentReader.OnEquipmentChanged += EquipmentReader_OnEquipmentChanged;
 
-        //AddPrecondition(GoapKey.dangercombat, false);
+        AddPrecondition(GoapKey.dangercombat, false);
 
         AddPrecondition(GoapKey.shouldgather, true);
         AddEffect(GoapKey.shouldgather, false);
@@ -89,7 +92,19 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
     // requirements when the corpse interaction starts. A static item-ID allowlist
     // can become stale across client variants, so do not block the goal before it
     // can inspect the corpse cursor and report the game's actual cast result.
-    public override bool CanRun() => classConfig.Skin || canRun;
+    public override bool CanRun()
+    {
+        if (interruptedByCombat)
+        {
+            // Force a goal transition even if the combat flag has already dropped.
+            // Otherwise OnEnter will not run again and the retained corpse stalls.
+            if (combatLog.PlayerOrPetCombat() ||
+                Stopwatch.GetElapsedTime(interruptedAt).TotalMilliseconds < 1000)
+                return false;
+            interruptedByCombat = false;
+        }
+        return classConfig.Skin || canRun;
+    }
 
     public void OnGoapEvent(GoapEventArgs e)
     {
@@ -137,6 +152,7 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
         int attempts = 0;
         while (attempts < MAX_ATTEMPTS)
         {
+            if (AbortForIncomingDamage()) return;
             bool foundTarget = bits.Target() && bits.Target_Dead();
 
             if (!foundTarget && state.LastCombatKillCount == 1)
@@ -198,7 +214,9 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
             if (!playerReader.MinRangeZero())
             {
                 e = wait.Until(MAX_TIME_TO_REACH_MELEE,
-                    bits.NotMoving, input.PressApproachOnCooldown);
+                    () => bits.NotMoving() || IncomingDamage(), input.PressApproachOnCooldown);
+
+                if (AbortForIncomingDamage()) return;
 
                 LogReachedCorpse(logger, e);
                 interact = !playerReader.MinRangeZero();
@@ -208,6 +226,8 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
             playerReader.CastEvent.ForceUpdate(0);
 
             e = wait.Until(MAX_TIME_TO_DETECT_CAST, CastStartedOrFailed, interact ? Empty : WhileNotCastingInteract);
+
+            if (AbortForIncomingDamage()) return;
 
             if (logger.IsEnabled(LogLevel.Information))
             {
@@ -246,7 +266,15 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
             int waitTime = remainMs + playerReader.SpellQueueTimeMs + playerReader.NetworkLatency;
             LogAwaitCastbarFinish(logger, herbalism ? "Herb Gathering" : "Skinning", waitTime);
 
-            e = wait.Until(waitTime, herbalism ? HerbalismCastEnded : SkinningCastEnded);
+            e = wait.Until(waitTime, () => IncomingDamage() ||
+                (herbalism ? HerbalismCastEnded() : SkinningCastEnded()));
+
+            if (AbortForIncomingDamage() || playerReader.CastState == UI_ERROR.ERR_SPELL_FAILED_INTERRUPTED ||
+                playerReader.LastUIError == UI_ERROR.ERR_SPELL_FAILED_INTERRUPTED)
+            {
+                if (!interruptedByCombat) ExitInterruptOrFailed(true);
+                return;
+            }
 
             if (herbalism
                 ? e < 0 || playerReader.LastUIError != UI_ERROR.SPELL_FAILED_TRY_AGAIN
@@ -311,10 +339,25 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
 
     private void ExitInterruptOrFailed(bool interrupted)
     {
-        if (!interrupted)
+        if (interrupted)
+        {
+            interruptedByCombat = true;
+            interruptedAt = Stopwatch.GetTimestamp();
+        }
+        else
             state.GatherableCorpseCount = Math.Max(0, state.GatherableCorpseCount - 1);
 
         ClearTargetIfExists();
+    }
+
+    private bool IncomingDamage() => combatLog.DamageTakenCount() > 0;
+
+    private bool AbortForIncomingDamage()
+    {
+        if (!IncomingDamage()) return false;
+        Log("Interrupted due combat!");
+        ExitInterruptOrFailed(true);
+        return true;
     }
 
     private void ClearTargetIfExists()
@@ -441,7 +484,7 @@ public sealed partial class SkinningGoal : GoapGoal, IGoapEventListener, IDispos
 
     private bool CastStartedOrFailed()
     {
-        return playerReader.IsCasting() ||
+        return IncomingDamage() || playerReader.IsCasting() ||
             playerReader.LastUIError is
             UI_ERROR.ERR_LOOT_LOCKED or
             UI_ERROR.ERR_REQUIRES_S;

@@ -3,7 +3,8 @@
   "Skin": true,
   "Blacklist": [
     "Greater Barrens Kodo",    
-    "Wooly Kodo"
+    "Wooly Kodo",
+    "塔特尔神父"
   ],
   "PathFilename": "_pack\\1-20\\Draenei\\9-10_Azuremyst Isle.json",
   "Pull": {

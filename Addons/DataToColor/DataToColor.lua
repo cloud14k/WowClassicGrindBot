@@ -176,7 +176,7 @@ DataToColor.DATA_CONFIG = {
     ACCEPT_PARTY_REQUESTS = false, -- O
     DECLINE_PARTY_REQUESTS = false, -- O
     AUTO_REPAIR_ITEMS = true, -- O
-    -- AUTO_RESURRECT = true, -- Disabled: do not automatically release or retrieve the corpse.
+    AUTO_RESURRECT = true, -- Automatically release spirit on death; never retrieve the corpse.
     AUTO_SELL_GREY_ITEMS = true
 }
 

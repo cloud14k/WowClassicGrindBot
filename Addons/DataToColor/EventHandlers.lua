@@ -33,8 +33,6 @@ local UnitIsGhost = UnitIsGhost
 local C_Map = C_Map
 local DEFAULT_CHAT_FRAME = DEFAULT_CHAT_FRAME
 local RepopMe = RepopMe
-local RetrieveCorpse = RetrieveCorpse
-local GetCorpseRecoveryDelay = GetCorpseRecoveryDelay
 
 local ContainerIDToInventoryID = DataToColor.ContainerIDToInventoryID
 local NUM_BAG_SLOTS = NUM_BAG_SLOTS
@@ -1273,8 +1271,6 @@ function DataToColor:OnPlayerSoftInteractChanged(event, old, new)
     end
 end
 
-local CORPSE_RETRIEVAL_DISTANCE = 40
-
 -----------------------------------------------------------------------------
 -- Begin Event Section -- -- Begin Event Section -- -- Begin Event Section --
 -- Begin Event Section -- -- Begin Event Section -- -- Begin Event Section --
@@ -1290,10 +1286,6 @@ function DataToColor:HandlePlayerInteractionEvents()
     if DataToColor.DATA_CONFIG.AUTO_REPAIR_ITEMS then
         DataToColor:RepairItems()
     end
-    -- Automatic resurrection disabled.
-    -- if DataToColor.DATA_CONFIG.AUTO_RESURRECT then
-    --     DataToColor:ResurrectPlayer()
-    -- end
 end
 
 -- Declines/Accepts Party Invites.
@@ -1317,33 +1309,6 @@ function DataToColor:RepairItems()
         local cost = GetRepairAllCost()
         if CanMerchantRepair() and cost > 0 and GetMoney() >= cost then
             RepairAllItems()
-        end
-    end
-end
-
---the x and y is 0 if not dead
---runs the RetrieveCorpse() function to ressurrect
-function DataToColor:ResurrectPlayer()
-    if DataToColor.globalTime % 700 == 1 then
-        if UnitIsDeadOrGhost(DataToColor.C.unitPlayer) then
-
-            -- Accept Release Spirit immediately after dying
-            if not UnitIsGhost(DataToColor.C.unitPlayer) and UnitIsGhost(DataToColor.C.unitPlayer) ~= nil then
-                RepopMe()
-            end
-            if UnitIsGhost(DataToColor.C.unitPlayer) then
-                local cX, cY = DataToColor:GetCorpsePosition()
-                local x, y = DataToColor:GetPosition()
-                -- Waits so that we are in range of specified retrieval distance, and ensures there is no delay timer before attemtping to resurrect
-                if cX ~= 0 and cY ~= 0 and
-                    math.abs(cX - x) < CORPSE_RETRIEVAL_DISTANCE / 1000 and
-                    math.abs(cY - y) < CORPSE_RETRIEVAL_DISTANCE / 1000 and
-                    GetCorpseRecoveryDelay() == 0 then
-                    DEFAULT_CHAT_FRAME:AddMessage('Attempting to retrieve corpse')
-                    -- Accept Retrieve Corpsse when near enough
-                    RetrieveCorpse()
-                end
-            end
         end
     end
 end
@@ -1410,6 +1375,10 @@ end
 function DataToColor:OnPlayerDead_BitCache(event)
     if DataToColor.BitCache and DataToColor.BitCache.bits1 then
         DataToColor.BitCache.bits1.playerIsDeadOrGhost = true
+    end
+    if DataToColor.DATA_CONFIG.AUTO_RESURRECT and UnitIsGhost(DataToColor.C.unitPlayer) == false then
+        -- Release spirit immediately. Retrieving the corpse remains manual.
+        RepopMe()
     end
 end
 

@@ -265,6 +265,7 @@ public static class DependencyInjection
         s.AddSingleton<IBotController, ConfigBotController>();
         s.AddSingleton<IAddonReader, ConfigAddonReader>();
         s.AddSingleton<IMailSettingsService, NullMailSettingsService>();
+        s.AddSingleton<LevelTracker>();
 
         // Required by MainLayout even in configuration mode
         s.AddSingleton(_ => SpellDB.EmptyForConfiguration());
