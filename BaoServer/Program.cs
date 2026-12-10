@@ -120,6 +120,8 @@ public static class Program
             configuration.GetValue<bool>(TrainingCollectionSettings.ConfigurationKey),
             Path.Combine(contentRootPath, "appsettings.json")));
         services.AddSingleton(new HealthAlarmSettings(Path.Combine(contentRootPath, "health-alarm.json")));
+        services.AddSingleton(new BagFullAlarmSettings(Path.Combine(contentRootPath, "bag-full-alarm.json")));
+        services.AddSingleton<BagFullAlert>();
         services.AddSingleton(new MouseTargetingSettings(Path.Combine(contentRootPath, "mouse-targeting.json")));
         services.AddSingleton(new Core.Decision.DecisionSettings(
             new Core.Decision.DecisionConfiguration
@@ -143,6 +145,7 @@ public static class Program
         {
             services.AddCoreNormal(log);
             services.AddHostedService<HealthAlarmService>();
+            services.AddHostedService<BagFullAlarmService>();
         }
         else
         {

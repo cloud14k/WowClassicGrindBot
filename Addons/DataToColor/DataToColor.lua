@@ -201,6 +201,9 @@ DataToColor.SPELLBOOK_ALL_RANKS_END = SPELLBOOK_ALL_RANKS_END
 
 -- How often item frames change
 local ITEM_ITERATION_FRAME_CHANGE_RATE = FRAME_CHANGE_RATE
+-- Cell 20 summary when the bag queue is idle. Index 9 is reserved for the summary.
+local BAG_SUMMARY_BASE = 15900000
+local BAG_SUMMARY_UNKNOWN = BAG_SUMMARY_BASE + 500
 -- How often the actionbar frames change
 local ACTION_BAR_ITERATION_FRAME_CHANGE_RATE = FRAME_CHANGE_RATE
 -- How often the gossip frames change
@@ -1046,6 +1049,39 @@ function DataToColor:InitTrigger(t)
     end
 end
 
+local function ReadGeneralBagFreeSlots()
+    local total = 0
+    for bagNum = 0, 4 do
+        local slots = GetContainerNumSlots(bagNum)
+        if issecretvalue and issecretvalue(slots) then return end
+        slots = slots or 0
+        if bagNum == 0 and slots == 0 then return end
+
+        if slots > 0 then
+            local freeSlots, bagType = GetContainerNumFreeSlots(bagNum)
+            if issecretvalue and (issecretvalue(freeSlots) or issecretvalue(bagType)) then return end
+            if type(freeSlots) ~= "number" or freeSlots < 0 or freeSlots > slots then return end
+            if (bagType or 0) == 0 then total = total + freeSlots end
+        end
+    end
+    return total
+end
+
+do
+    local bagSummaryTime = 0
+    local bagSummary = BAG_SUMMARY_UNKNOWN
+
+    function DataToColor:GetBagCapacitySummary()
+        local now = GetTime()
+        if now >= bagSummaryTime then
+            local freeSlots = ReadGeneralBagFreeSlots()
+            bagSummary = freeSlots and freeSlots < 500 and BAG_SUMMARY_BASE + freeSlots or BAG_SUMMARY_UNKNOWN
+            bagSummaryTime = now + 0.1
+        end
+        return bagSummary
+    end
+end
+
 -- Function to mass generate all of the initial frames for the pixel reader
 function DataToColor:CreateFrames()
     local valueCache = {}
@@ -1235,7 +1271,8 @@ function DataToColor:CreateFrames()
                     --DataToColor:Print("bagQueue bagType:", bagType or 0, " | bagNum: ", bagNum, " | freeSlots: ", freeSlots, " | BagSlots: ", GetContainerNumSlots(bagNum), " | tick: ", globalTick)
                 end
             else
-                Pixel(int, 0, 20)
+                -- A reader attaching after login can still get the current capacity.
+                Pixel(int, DataToColor:GetBagCapacitySummary(), 20)
             end
 
             -- 21 22

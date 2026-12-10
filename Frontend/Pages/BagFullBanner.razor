@@ -1,0 +1,17 @@
+@inject BagFullAlert Alert
+@implements IDisposable
+
+@if (Alert.IsVisible)
+{
+    <div class="alert alert-warning" role="alert">
+        <strong>背包已满</strong> · 通用空位 0
+    </div>
+}
+
+@code {
+    protected override void OnInitialized() => Alert.Changed += OnChanged;
+
+    public void Dispose() => Alert.Changed -= OnChanged;
+
+    private void OnChanged() => _ = InvokeAsync(StateHasChanged);
+}

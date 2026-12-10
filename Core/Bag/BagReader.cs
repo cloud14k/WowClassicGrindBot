@@ -21,8 +21,15 @@ public sealed class BagReader : IDisposable, IReader
     private const int cBagMeta = 20;
     private const int cItemNumCount = 21;
     private const int cItemId = 22;
+    // Cell 20 uses bag index 9 for the aggregate when the per-bag queue is idle.
+    private const int BagSummaryBase = 15_900_000;
+    private const int BagSummaryUnknown = BagSummaryBase + 500;
 
     private readonly EquipmentReader equipmentReader;
+    private readonly object capacityLock = new();
+    private int receivedBagMeta;
+    private bool receivedBagSummary;
+    private int? generalFreeSlots;
 
     private readonly ItemDB ItemDB;
 
@@ -58,7 +65,9 @@ public sealed class BagReader : IDisposable, IReader
 
     public void Update(IAddonDataProvider reader)
     {
-        ReadBagMeta(reader, out bool metaChanged);
+        bool metaChanged;
+        lock (capacityLock)
+            ReadBagMeta(reader, out metaChanged);
 
         ReadInventory(reader, out bool inventoryChanged);
 
@@ -70,9 +79,32 @@ public sealed class BagReader : IDisposable, IReader
         }
     }
 
+    public int? GeneralFreeSlots
+    {
+        get { lock (capacityLock) return generalFreeSlots; }
+    }
+
+    public void Reset()
+    {
+        lock (capacityLock)
+        {
+            receivedBagMeta = 0;
+            receivedBagSummary = false;
+            generalFreeSlots = null;
+        }
+    }
+
     private void ReadBagMeta(IAddonDataProvider reader, out bool changed)
     {
         int data = reader.GetInt(cBagMeta);
+        if (data is >= BagSummaryBase and <= BagSummaryUnknown)
+        {
+            receivedBagSummary = true;
+            generalFreeSlots = data == BagSummaryUnknown ? null : data - BagSummaryBase;
+            changed = false;
+            return;
+        }
+
         if (data == 0)
         {
             changed = false;
@@ -99,6 +131,20 @@ public sealed class BagReader : IDisposable, IReader
             bag.BagType = (BagType)bagType;
             bag.SlotCount = slotCount;
             bag.FreeSlot = freeSlots;
+
+            if (!receivedBagSummary)
+            {
+                // Older addons report the backpack and all four bag slots, including empty slots.
+                int bit = 1 << index;
+                if (slotCount <= 99 && freeSlots <= slotCount && (index != 0 || slotCount > 0))
+                    receivedBagMeta |= bit;
+                else
+                    receivedBagMeta &= ~bit;
+
+                generalFreeSlots = receivedBagMeta == (1 << Bags.Length) - 1
+                    ? Bags.Sum(BagFreeSlotCount)
+                    : null;
+            }
 
             BagItems.RemoveAll(RemoveByIndex);
             bool RemoveByIndex(BagItem b)

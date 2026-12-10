@@ -4,7 +4,9 @@
   "Blacklist": [
     "Greater Barrens Kodo",    
     "Wooly Kodo",
-    "塔特尔神父"
+    "塔特尔神父",
+    "森林漫游者",
+    "峭壁行者"
   ],
   "PathFilename": "_pack\\1-20\\Draenei\\9-10_Azuremyst Isle.json",
   "Pull": {

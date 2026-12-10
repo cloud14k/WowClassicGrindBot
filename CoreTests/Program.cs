@@ -70,11 +70,12 @@ internal sealed class Program
         ["keybindings"] = _ => Test_KeyBindings.Run(logger, loggerFactory),
         ["record"] = Test_TrainingRecorder.Run,
         ["health-alarm"] = _ => Test_HealthAlarm.Run(),
+        ["bag-full-alert"] = _ => Test_BagFullAlert.Run(),
     };
 
     /// <summary>Suites that need no WoW process - see the attach decision in Main.</summary>
     private static readonly HashSet<string> offlineSuites =
-        new(StringComparer.OrdinalIgnoreCase) { "navmesh", "navmesh-cache", "p45", "forever-region", "routegen", "npc-regression", "combat-recovery", "goal-liveness", "corpse-navigation", "navmesh-follow", "probe-screenshot", "forever-xp", "probe-watch", "position-watch", "state", "keybindings", "record", "health-alarm", "cursor-grab", "cursor-compare", "cursor-hash" };
+        new(StringComparer.OrdinalIgnoreCase) { "navmesh", "navmesh-cache", "p45", "forever-region", "routegen", "npc-regression", "combat-recovery", "goal-liveness", "corpse-navigation", "navmesh-follow", "probe-screenshot", "forever-xp", "probe-watch", "position-watch", "state", "keybindings", "record", "health-alarm", "bag-full-alert", "cursor-grab", "cursor-compare", "cursor-hash" };
 
     public static Task Main(string[] args)
     {

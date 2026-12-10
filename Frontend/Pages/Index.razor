@@ -40,6 +40,7 @@
 </style>
 
 <div class="container-fluid">
+    <BagFullBanner />
     @if (client.IsForever && !System.IO.File.Exists(System.IO.Path.Join(dataConfig.ExpDbc, "spells.json")))
     {
         <div class="alert alert-warning" role="alert">

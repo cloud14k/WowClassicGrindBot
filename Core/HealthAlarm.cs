@@ -6,17 +6,20 @@ using System.Threading;
 namespace Core;
 
 /// <summary>Persistent, immediately applied host-wide alarm switch.</summary>
-public sealed class HealthAlarmSettings
+public abstract class AlarmSettings
 {
     private readonly string path;
+    private readonly object writeLock = new();
     private int enabled;
 
-    public HealthAlarmSettings(string path)
+    protected AlarmSettings(string path, bool enabledByDefault)
     {
         this.path = path;
+        enabled = enabledByDefault ? 1 : 0;
         try
         {
-            if (File.Exists(path) && JsonSerializer.Deserialize<bool>(File.ReadAllText(path))) enabled = 1;
+            if (File.Exists(path))
+                enabled = JsonSerializer.Deserialize<bool>(File.ReadAllText(path)) ? 1 : 0;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
     }
@@ -25,16 +28,21 @@ public sealed class HealthAlarmSettings
 
     public void SetEnabled(bool value)
     {
-        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
+        lock (writeLock)
         {
-            File.WriteAllText(temporary, JsonSerializer.Serialize(value));
-            File.Move(temporary, path, true);
-            Volatile.Write(ref enabled, value ? 1 : 0);
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, JsonSerializer.Serialize(value));
+                File.Move(temporary, path, true);
+                Volatile.Write(ref enabled, value ? 1 : 0);
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 }
+
+public sealed class HealthAlarmSettings(string path) : AlarmSettings(path, enabledByDefault: false);
 
 public static class HealthAlarm
 {
