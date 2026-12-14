@@ -8,6 +8,7 @@ using Core.Training;
 using SharedLib;
 using System;
 using System.Collections.Generic;
+using System.Collections.Frozen;
 using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Linq;
@@ -27,6 +28,8 @@ internal static class Test_GoalLiveness
     {
         StandalonePathSelection();
         ProfileClassValidation();
+        HunterPetRecovery();
+        HealthRecoverySettingsPersistence();
         TargetLevelFiltering();
         BlacklistedTargetRecovery();
         WaitDeadlines();
@@ -84,6 +87,77 @@ internal static class Test_GoalLiveness
         AssertThrows<InvalidOperationException>(() => profile.ValidatePlayerClass(UnitClass.Hunter),
             "A Rogue profile cannot be run on a Hunter");
         new ClassConfiguration().ValidatePlayerClass(UnitClass.Hunter);
+    }
+
+    private static void HunterPetRecovery()
+    {
+        using Test_CombatRecovery.Fixture f = new();
+        HealthRecoverySettings settings = new();
+        f.Provider.Data[46] = (int)UnitClass.Hunter * 100;
+        f.Provider.Data[10] = f.Provider.Data[38] = 99;
+        f.Provider.Data[11] = f.Provider.Data[39] = 80; // 81%
+        var goal = new WaitForHealthGoal(f.Player, null!, f.Wait, f.Bits, settings);
+        Assert(!goal.CanRun(), "A hunter and pet above 80% can continue");
+        f.Provider.Data[39] = 79;
+        Assert(goal.CanRun(), "A pet at 80% keeps the hunter waiting");
+        f.Provider.Data[39] = 80;
+        f.Provider.Data[11] = 79;
+        Assert(goal.CanRun(), "A hunter at 80% waits when a pet is present");
+        f.Provider.Data[8] &= ~(1 << 6);
+        f.Bits.Update(f.Provider);
+        Assert(goal.CanRun(), "Player recovery applies without a pet");
+        f.Provider.Data[8] |= 1 << 6;
+        f.Bits.Update(f.Provider);
+        f.Provider.Data[11] = 80;
+        f.Provider.Data[38] = 0;
+        Assert(!goal.CanRun(), "Unknown pet health does not block the hunter");
+        f.Provider.Data[11] = 78;
+        Assert(goal.CanRun(), "Unknown pet health does not bypass player recovery");
+        f.Provider.Data[11] = 80;
+        settings.Save(true, 80, false, 80);
+        f.Provider.Data[38] = 99;
+        f.Provider.Data[39] = 30;
+        Assert(!goal.CanRun(), "Pet recovery can be disabled");
+        settings.Save(false, 80, true, 80);
+        f.Provider.Data[11] = 30;
+        f.Provider.Data[39] = 80;
+        Assert(!goal.CanRun(), "Player recovery can be disabled independently");
+        settings.Save(true, 60, true, 50);
+        var parser = new ExpressionParser(
+            new() { ["PetHealth%"] = f.Player.PetHealthPercent, ["PetRecoveryThreshold%"] = () => settings.Current.PetPercent },
+            FrozenDictionary<string, Func<bool>>.Empty,
+            FrozenDictionary<string, Func<ReadOnlySpan<char>, Requirement>>.Empty,
+            NullLogger.Instance, new HashSet<string> { "PetHealth%" });
+        Requirement heal = parser.Parse("PetHealth% <= PetRecoveryThreshold%");
+        f.Provider.Data[11] = 60;
+        f.Provider.Data[39] = 50;
+        Assert(!goal.CanRun(), "Independent thresholds apply above their configured values");
+        f.Provider.Data[39] = 49;
+        Assert(goal.CanRun(), "The configured pet threshold blocks at its boundary");
+        Assert(heal.HasRequirement(), "Pet healing uses the configured threshold");
+        f.Provider.Data[39] = 50;
+        Assert(!heal.HasRequirement(), "Pet healing stops above the configured threshold");
+        f.Provider.Data[11] = 59;
+        Assert(goal.CanRun(), "The configured player threshold blocks at its boundary");
+        f.Provider.Data[11] = 60;
+        f.Provider.Data[39] = 30;
+        f.Provider.Data[46] = (int)UnitClass.Warlock * 100;
+        Assert(!goal.CanRun(), "Pet recovery is restricted to hunters");
+    }
+
+    private static void HealthRecoverySettingsPersistence()
+    {
+        string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"health-recovery-{Guid.NewGuid():N}.json");
+        try
+        {
+            HealthRecoverySettings settings = new(path);
+            settings.Save(false, 45, true, 72);
+            Assert(new HealthRecoverySettings(path).Current == settings.Current,
+                "Recovery settings persist both switches and thresholds");
+            AssertThrows<ArgumentOutOfRangeException>(() => settings.Save(true, 100, true, 72),
+                "Recovery thresholds reject unreachable 100%");
+        }
+        finally { System.IO.File.Delete(path); }
     }
 
     private static void TargetLevelFiltering()

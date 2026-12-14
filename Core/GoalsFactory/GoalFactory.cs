@@ -223,10 +223,8 @@ public static class GoalFactory
             ResolvePetClass(services, playerReader.Class);
 
             if (classConfig.Parallel.Sequence.Length > 0)
-            {
                 services.AddScoped<GoapGoal, ParallelGoal>();
-                services.AddScoped<GoapGoal, WaitForHealthGoal>();
-            }
+            services.AddScoped<GoapGoal, WaitForHealthGoal>();
 
             ResolveAdhocGoals(services, classConfig);
 
@@ -253,10 +251,8 @@ public static class GoalFactory
             services.AddScoped<GoapGoal, FollowFocusGoal>();
 
             if (classConfig.Parallel.Sequence.Length > 0)
-            {
                 services.AddScoped<GoapGoal, ParallelGoal>();
-                services.AddScoped<GoapGoal, WaitForHealthGoal>();
-            }
+            services.AddScoped<GoapGoal, WaitForHealthGoal>();
 
             ResolveAdhocGoals(services, classConfig);
         }
@@ -289,10 +285,8 @@ public static class GoalFactory
             ResolvePetClass(services, playerReader.Class);
 
             if (classConfig.Parallel.Sequence.Length > 0)
-            {
                 services.AddScoped<GoapGoal, ParallelGoal>();
-                services.AddScoped<GoapGoal, WaitForHealthGoal>();
-            }
+            services.AddScoped<GoapGoal, WaitForHealthGoal>();
 
             ResolveAdhocGoals(services, classConfig);
 

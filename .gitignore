@@ -336,6 +336,7 @@ CoreTests/routegen-out/
 **/health-alarm.json
 **/bag-full-alarm.json
 **/mouse-targeting.json
+**/health-recovery.json
 *.7z
 
 # Local offline-map experiments and their generated data

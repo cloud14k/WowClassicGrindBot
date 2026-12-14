@@ -11,15 +11,20 @@ public sealed class WaitForHealthGoal : GoapGoal
     private readonly PlayerReader player;
     private readonly StopMoving stopMoving;
     private readonly Wait wait;
+    private readonly AddonBits bits;
+    private readonly HealthRecoverySettings settings;
     private bool eating;
     private bool drinking;
 
-    public WaitForHealthGoal(PlayerReader player, StopMoving stopMoving, Wait wait)
+    public WaitForHealthGoal(PlayerReader player, StopMoving stopMoving, Wait wait,
+        AddonBits bits, HealthRecoverySettings settings)
         : base(nameof(WaitForHealthGoal))
     {
         this.player = player;
         this.stopMoving = stopMoving;
         this.wait = wait;
+        this.bits = bits;
+        this.settings = settings;
         AddPrecondition(GoapKey.incombat, false);
         AddPrecondition(GoapKey.isdead, false);
     }
@@ -38,7 +43,11 @@ public sealed class WaitForHealthGoal : GoapGoal
         int mana = player.ManaPercent();
         if (health >= 100) eating = false;
         if (mana >= 100) drinking = false;
-        return health is >= 0 and < 80 || eating || drinking;
+        HealthRecoverySettings.Options options = settings.Current;
+        int petHealth = player.PetHealthPercent();
+        return options.WaitForPlayer && health >= 0 && health <= options.PlayerPercent ||
+            options.WaitForPet && player.Class == UnitClass.Hunter && bits.Pet() &&
+                petHealth >= 0 && petHealth <= options.PetPercent || eating || drinking;
     }
 
     public override void OnEnter() => stopMoving.Stop();

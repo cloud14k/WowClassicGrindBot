@@ -142,6 +142,7 @@ public static class DependencyInjection
         s.TryAddSingleton<TrainingCollectionSettings>();
         s.ForwardSingleton<Core.Decision.DecisionSettings>(sp);
         s.AddSingleton(_ => sp.GetService<MouseTargetingSettings>() ?? new MouseTargetingSettings());
+        s.AddSingleton(_ => sp.GetService<HealthRecoverySettings>() ?? new HealthRecoverySettings());
         s.ForwardSingleton<Core.Decision.AIServiceStatus>(sp);
         s.TryAddSingleton<TrainingRecorder>();
         s.ForwardSingleton<ILoggerFactory>(sp);

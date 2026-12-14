@@ -8,12 +8,41 @@
 @inject HealthAlarmSettings healthAlarmSettings
 @inject BagFullAlarmSettings bagFullAlarmSettings
 @inject MouseTargetingSettings mouseTargetingSettings
+@inject HealthRecoverySettings healthRecoverySettings
 @inject ILogger<Settings> Logger
 @implements IDisposable
 @using Core.Training
 @using Core.Decision
 @using Game
 @using HidShared
+
+<Card class="mt-2">
+    <CardHeader>战后血量恢复</CardHeader>
+    <CardBody>
+        <div class="d-flex flex-wrap align-items-end gap-3">
+            <label class="form-check-label">
+                <input type="checkbox" class="form-check-input me-2" @bind="waitForPlayerHealth" @bind:after="ResetHealthRecoveryFeedback" />
+                等待人物血量恢复
+            </label>
+            <label>人物血量须高于（%）
+                <input class="form-control" type="number" min="0" max="99" @bind="playerHealthThreshold" @bind:after="ResetHealthRecoveryFeedback" disabled="@(!waitForPlayerHealth)" />
+            </label>
+        </div>
+        <div class="d-flex flex-wrap align-items-end gap-3 mt-2">
+            <label class="form-check-label">
+                <input type="checkbox" class="form-check-input me-2" @bind="waitForPetHealth" @bind:after="ResetHealthRecoveryFeedback" />
+                等待宠物血量恢复
+            </label>
+            <label>宠物血量须高于（%）
+                <input class="form-control" type="number" min="0" max="99" @bind="petHealthThreshold" @bind:after="ResetHealthRecoveryFeedback" disabled="@(!waitForPetHealth)" />
+            </label>
+        </div>
+        <button class="btn btn-primary mt-2" @onclick="SaveHealthRecovery">保存</button>
+        <div class="text-muted small mt-1">本地决策模式下生效。宠物选项仅对猎人且宠物存在时生效；宠物血量无法读取时不等待。吃喝恢复仍按原有规则执行。</div>
+        @if (healthRecoveryError is not null) { <div class="text-danger small">@healthRecoveryError</div> }
+        @if (healthRecoverySaved) { <div class="text-success small">已保存并生效</div> }
+    </CardBody>
+</Card>
 
 <Card class="mt-2">
     <CardHeader>血量报警</CardHeader>
@@ -182,6 +211,12 @@
 </Card>
 
 @code {
+    private bool waitForPlayerHealth;
+    private int? playerHealthThreshold;
+    private bool waitForPetHealth;
+    private int? petHealthThreshold;
+    private string? healthRecoveryError;
+    private bool healthRecoverySaved;
     private int selectedRegion;
     private bool healthAlarmEnabled;
     private string? healthAlarmError;
@@ -225,6 +260,11 @@
 
     protected override void OnInitialized()
     {
+        var recovery = healthRecoverySettings.Current;
+        waitForPlayerHealth = recovery.WaitForPlayer;
+        playerHealthThreshold = recovery.PlayerPercent;
+        waitForPetHealth = recovery.WaitForPet;
+        petHealthThreshold = recovery.PetPercent;
         healthAlarmEnabled = healthAlarmSettings.Enabled;
         bagFullAlarmEnabled = bagFullAlarmSettings.Enabled;
         var mouseTargeting = mouseTargetingSettings.Current;
@@ -233,6 +273,29 @@
         inputBackend = inputSettings.Backend;
         hidPort = inputSettings.Port;
         RefreshHidPorts();
+    }
+
+    private void ResetHealthRecoveryFeedback()
+    {
+        healthRecoveryError = null;
+        healthRecoverySaved = false;
+    }
+
+    private void SaveHealthRecovery()
+    {
+        ResetHealthRecoveryFeedback();
+        if (playerHealthThreshold is not (>= 0 and <= 99) || petHealthThreshold is not (>= 0 and <= 99))
+        {
+            healthRecoveryError = "请输入 0 到 99 之间的整数。";
+            return;
+        }
+        try
+        {
+            healthRecoverySettings.Save(waitForPlayerHealth, playerHealthThreshold.Value,
+                waitForPetHealth, petHealthThreshold.Value);
+            healthRecoverySaved = true;
+        }
+        catch (Exception ex) { healthRecoveryError = $"保存失败：{ex.Message}"; }
     }
 
     private void ResetMouseTargetingFeedback()

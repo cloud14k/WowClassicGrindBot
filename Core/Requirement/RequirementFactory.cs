@@ -97,6 +97,7 @@ public sealed partial class RequirementFactory
 
         NpcNameFinder npcNameFinder = sp.GetRequiredService<NpcNameFinder>();
         AddonBits bits = sp.GetRequiredService<AddonBits>();
+        HealthRecoverySettings recoverySettings = sp.GetService<HealthRecoverySettings>() ?? new HealthRecoverySettings();
         BuffStatus<IPlayer> playerBuffs = sp.GetRequiredService<BuffStatus<IPlayer>>();
         BuffStatus<IFocus> focusBuffs = sp.GetRequiredService<BuffStatus<IFocus>>();
         TargetDebuffStatus targetDebuffs = sp.GetRequiredService<TargetDebuffStatus>();
@@ -239,6 +240,7 @@ public sealed partial class RequirementFactory
             { "TargetHealth%", playerReader.TargetHealthPercent },
             { "FocusHealth%", playerReader.FocusHealthPercent },
             { "PetHealth%", playerReader.PetHealthPercent },
+            { "PetRecoveryThreshold%", () => recoverySettings.Current.PetPercent },
             { ManaP, playerReader.ManaPercent },
             { "Mana", playerReader.ManaCurrent },
             { "Energy", playerReader.PTCurrent },

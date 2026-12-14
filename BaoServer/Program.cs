@@ -123,6 +123,7 @@ public static class Program
         services.AddSingleton(new BagFullAlarmSettings(Path.Combine(contentRootPath, "bag-full-alarm.json")));
         services.AddSingleton<BagFullAlert>();
         services.AddSingleton(new MouseTargetingSettings(Path.Combine(contentRootPath, "mouse-targeting.json")));
+        services.AddSingleton(new HealthRecoverySettings(Path.Combine(contentRootPath, "health-recovery.json")));
         services.AddSingleton(new Core.Decision.DecisionSettings(
             new Core.Decision.DecisionConfiguration
             {
