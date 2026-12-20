@@ -216,7 +216,7 @@
     "Rank": 0,
     "Faction": 32,
     "NpcFlag": 0,
-    "SkinLoot": 0,
+    "SkinLoot": 69,
     "Family": 1,
     "Type": 1
   },
@@ -1529,7 +1529,7 @@
     "Rank": 0,
     "Faction": 32,
     "NpcFlag": 0,
-    "SkinLoot": 0,
+    "SkinLoot": 299,
     "Family": 1,
     "Type": 1
   },
